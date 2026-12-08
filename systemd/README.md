@@ -36,7 +36,6 @@ sudo -u ip-blocklist env GIT_SSH_COMMAND="ssh -i /etc/ip-blocklist/deploy_key -o
 
 # Services
 sudo cp /opt/ip-blocklist/systemd/ip-blocklist-* /etc/systemd/system/
-sudo rm /etc/systemd/system/ip-blocklist-*.md 2>/dev/null || true
 sudo systemctl daemon-reload
 sudo systemctl enable --now ip-blocklist-scan.timer ip-blocklist-publish.timer
 ```
