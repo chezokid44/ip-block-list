@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""IP blocklist scanner: log scanning and SQLite database.
+
+Reads SSH login failures (from /var/log/auth.log, or from journald when that
+file does not exist) and Apache/nginx access logs. It counts failures per IP
+in SQLite and lists an IP once it reaches the threshold (default 3). Listed
+IPs never expire. IPs on the allowlist are never counted or listed.
+
+Python 3 standard library only.
+
+Usage:
+  ipblocklist.py [-c CONFIG] scan [-v]   read new log lines and update the DB
+  ipblocklist.py [-c CONFIG] list        print listed IPs, one per line
+  ipblocklist.py [-c CONFIG] show IP     show the counters for one IP
+  ipblocklist.py [-c CONFIG] stats       show totals
+
+The default config path is /etc/ip-blocklist/config.ini. Every setting has a
+default, so the file is optional (see config.example.ini).
+"""
+
+import argparse
+import configparser
+import contextlib
+import fcntl
+import fnmatch
+import glob
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from datetime import datetime, timezone
+import sqlite3
+
+DEFAULT_CONFIG_PATH = "/etc/ip-blocklist/config.ini"
+
+DEFAULTS = {
+    "general": {
+        "database": "/var/lib/ip-blocklist/blocklist.db",
+        "threshold": "3",
+        "allowlist": "/etc/ip-blocklist/allowlist.txt",
+        # Skip private, loopback, link-local and other non-public addresses.
+        "ignore_private": "yes",
+    },
+    "ssh": {
+        "enabled": "yes",
+        # auto: use log_files if any exist, otherwise journald.
+        "source": "auto",
+        "log_files": "/var/log/auth.log",
+        "journal_identifiers": "sshd sshd-session",
+    },
+    "http": {
+        "enabled": "yes",
+        "log_files": "/var/log/apache2/*access.log /var/log/nginx/*access.log",
+        "statuses": "404",
+        # Paths browsers request on their own; a 404 on these is not counted.
+        "ignore_paths": "/favicon.ico /robots.txt /apple-touch-icon*.png",
+    },
+}
+
+# ---------------------------------------------------------------- parsing
+
+SSHD_TAG = re.compile(r"\bsshd(?:-session)?\[\d+\]: ")
+REPEATED = re.compile(r"^message repeated (\d+) times: \[ ?(.*?) ?\]$")
+SSH_FAILURES = [
+    # One line per failed attempt for an existing user.
+    re.compile(r"^Failed \S+ for (?!invalid user )\S.* from (\S+)(?: port \d+)?"),
+    # One line per connection for a user that does not exist. "Failed ... for
+    # invalid user" lines are not counted, so this attempt is counted once.
+    re.compile(r"^Invalid user .*? from (\S+)(?: port \d+)?"),
+]
+
+HTTP_LINE = re.compile(
+    r'^(?:\S+ )?(\S+) \S+ \S+ \[[^\]]*\] "((?:[^"\\]|\\.)*)" (\d{3})(?: |$)'
+)
+
+
+def normalize_ip(text):
+    """Return an ipaddress object for text, or None. IPv4-mapped IPv6 becomes
+    IPv4, so the same address is always stored the same way."""
+    text = text.strip().strip("[]")
+    text = text.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def parse_ssh_message(message):
+    """Parse an sshd message (without the syslog prefix).
+    Returns (ip, count) or None."""
+    message = message.strip()
+    count = 1
+    m = REPEATED.match(message)
+    if m:
+        count, message = int(m.group(1)), m.group(2)
+    for pattern in SSH_FAILURES:
+        m = pattern.match(message)
+        if m:
+            ip = normalize_ip(m.group(1))
+            return (ip, count) if ip else None
+    return None
+
+
+def parse_auth_log_line(line):
+    m = SSHD_TAG.search(line)
+    if not m:
+        return None
+    return parse_ssh_message(line[m.end():])
+
+
+def parse_http_line(line, statuses, ignore_paths=()):
+    """Parse a combined/common/vhost_combined access log line.
+    Returns (ip, 1) when the status is one of statuses, else None."""
+    m = HTTP_LINE.match(line)
+    if not m or int(m.group(3)) not in statuses:
+        return None
+    parts = m.group(2).split(" ")
+    if len(parts) >= 2 and ignore_paths:
+        path = parts[1].split("?", 1)[0]
+        if any(fnmatch.fnmatchcase(path, p) for p in ignore_paths):
+            return None
+    ip = normalize_ip(m.group(1))
+    return (ip, 1) if ip else None
+
+
+# -------------------------------------------------------------- allowlist
+
+class Allowlist:
+    """IPs and CIDR ranges, one per line. '#' starts a comment."""
+
+    def __init__(self, path=None):
+        self.networks = []
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    entry = line.split("#", 1)[0].strip()
+                    if not entry:
+                        continue
+                    try:
+                        net = ipaddress.ip_network(entry, strict=False)
+                    except ValueError:
+                        warn(f"allowlist {path}:{n}: not an IP or CIDR: {entry!r}")
+                        continue
+                    self.networks.append(net)
+
+    def __contains__(self, ip):
+        return any(ip.version == n.version and ip in n for n in self.networks)
+
+
+# --------------------------------------------------------------- database
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS ips (
+    ip            TEXT PRIMARY KEY,           -- unique: one row per IP
+    ssh_failures  INTEGER NOT NULL DEFAULT 0,
+    http_failures INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL,
+    last_seen     TEXT NOT NULL,
+    listed_at     TEXT                        -- set once, never cleared
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ips_listed ON ips(listed_at);
+CREATE TABLE IF NOT EXISTS file_state (
+    path   TEXT PRIMARY KEY,
+    inode  INTEGER NOT NULL,
+    offset INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS journal_state (
+    name   TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL
+);
+"""
+
+UPSERT = """
+INSERT INTO ips (ip, ssh_failures, http_failures, first_seen, last_seen, listed_at)
+VALUES (:ip, :ssh, :http, :now, :now, CASE WHEN :ssh + :http >= :th THEN :now END)
+ON CONFLICT(ip) DO UPDATE SET
+    ssh_failures  = ssh_failures + excluded.ssh_failures,
+    http_failures = http_failures + excluded.http_failures,
+    last_seen     = excluded.last_seen,
+    listed_at     = COALESCE(listed_at, CASE
+        WHEN ssh_failures + http_failures
+             + excluded.ssh_failures + excluded.http_failures >= :th
+        THEN excluded.last_seen END)
+"""
+
+
+def open_db(path):
+    if os.path.dirname(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def ip_sort_key(text):
+    ip = ipaddress.ip_address(text)
+    return (ip.version, int(ip))
+
+
+# ---------------------------------------------------------------- reading
+
+def read_log_file(conn, path, on_line):
+    """Call on_line for each complete line added to path since the last run.
+    Handles rotation (finishes the old file if it is now path.1) and
+    truncation. Returns (lines_read, state) where state is saved later in
+    the same transaction as the counts."""
+    row = conn.execute(
+        "SELECT inode, offset FROM file_state WHERE path = ?", (path,)
+    ).fetchone()
+    lines = 0
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        offset = 0
+        if row:
+            old_inode, old_offset = row
+            if old_inode == st.st_ino:
+                # Same file. If it shrank it was truncated: start again.
+                offset = old_offset if st.st_size >= old_offset else 0
+            else:
+                lines += _finish_rotated(path + ".1", old_inode, old_offset, on_line)
+        n, offset = _read_lines(f, offset, on_line)
+        lines += n
+    return lines, (path, st.st_ino, offset)
+
+
+def _finish_rotated(old_path, inode, offset, on_line):
+    try:
+        with open(old_path, "rb") as f:
+            if os.fstat(f.fileno()).st_ino != inode:
+                return 0
+            return _read_lines(f, offset, on_line)[0]
+    except FileNotFoundError:
+        return 0
+
+
+def _read_lines(f, offset, on_line):
+    """Read complete lines from offset. A partly written last line is left
+    for the next run."""
+    f.seek(offset)
+    n = 0
+    for raw in f:
+        if not raw.endswith(b"\n"):
+            break
+        offset += len(raw)
+        n += 1
+        on_line(raw.decode("utf-8", "replace"))
+    return n, offset
+
+
+def read_journal(conn, identifiers, on_message):
+    """Call on_message for each sshd journal entry since the last run.
+    Returns (entries_read, cursor or None)."""
+    row = conn.execute(
+        "SELECT cursor FROM journal_state WHERE name = 'ssh'"
+    ).fetchone()
+    cmd = ["journalctl", "--no-pager", "-q", "-o", "json",
+           "--output-fields=MESSAGE"]
+    cmd += [f"SYSLOG_IDENTIFIER={i}" for i in identifiers]
+    if row:
+        cmd.append(f"--after-cursor={row[0]}")
+    cursor, n = None, 0
+    with tempfile.TemporaryFile() as err:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err,
+                              text=True, errors="replace") as proc:
+            for line in proc.stdout:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                msg = entry.get("MESSAGE")
+                if isinstance(msg, list):  # journald sends non-UTF-8 as bytes
+                    msg = bytes(msg).decode("utf-8", "replace")
+                if isinstance(msg, str):
+                    on_message(msg)
+                    n += 1
+                cursor = entry.get("__CURSOR") or cursor
+        if proc.wait() != 0:
+            err.seek(0)
+            raise RuntimeError("journalctl failed: "
+                               + err.read().decode("utf-8", "replace").strip())
+    return n, cursor
+
+
+# ------------------------------------------------------------------- scan
+
+class Scanner:
+    def __init__(self, cfg, verbose=False):
+        self.cfg = cfg
+        self.verbose = verbose
+        self.threshold = cfg.getint("general", "threshold")
+        self.allow = Allowlist(cfg.get("general", "allowlist"))
+        self.ignore_private = cfg.getboolean("general", "ignore_private")
+        self.statuses = {int(s) for s in cfg.get("http", "statuses").split()}
+        self.ignore_paths = cfg.get("http", "ignore_paths").split()
+        self.counts = defaultdict(lambda: [0, 0])  # ip -> [ssh, http]
+        self.skipped = 0
+
+    def log(self, msg):
+        if self.verbose:
+            print(msg)
+
+    def add(self, result, kind):
+        if not result:
+            return
+        ip, count = result
+        if (self.ignore_private and not ip.is_global) or ip in self.allow:
+            self.skipped += count
+            return
+        self.counts[str(ip)][kind] += count
+
+    def run(self, conn):
+        file_states, journal_cursor = [], None
+        total_lines = 0
+
+        if self.cfg.getboolean("ssh", "enabled"):
+            files = expand(self.cfg.get("ssh", "log_files"))
+            source = self.cfg.get("ssh", "source")
+            if source == "auto":
+                source = "file" if files else "journald"
+            on_line = lambda l: self.add(parse_auth_log_line(l), 0)
+            if source == "file":
+                for path in files:
+                    n, state = read_log_file(conn, path, on_line)
+                    file_states.append(state)
+                    total_lines += n
+                    self.log(f"ssh  {path}: {n} new lines")
+            elif source == "journald":
+                ids = self.cfg.get("ssh", "journal_identifiers").split()
+                n, journal_cursor = read_journal(
+                    conn, ids, lambda m: self.add(parse_ssh_message(m), 0))
+                total_lines += n
+                self.log(f"ssh  journald: {n} new entries")
+            else:
+                raise ValueError(f"[ssh] source must be auto, file or journald, not {source!r}")
+
+        if self.cfg.getboolean("http", "enabled"):
+            on_line = lambda l: self.add(
+                parse_http_line(l, self.statuses, self.ignore_paths), 1)
+            for path in expand(self.cfg.get("http", "log_files")):
+                n, state = read_log_file(conn, path, on_line)
+                file_states.append(state)
+                total_lines += n
+                self.log(f"http {path}: {n} new lines")
+
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        listed_before = count_listed(conn)
+        with conn:  # one transaction: counts and read positions together
+            conn.executemany(UPSERT, (
+                {"ip": ip, "ssh": c[0], "http": c[1], "now": now, "th": self.threshold}
+                for ip, c in self.counts.items()))
+            conn.executemany(
+                "INSERT OR REPLACE INTO file_state (path, inode, offset) VALUES (?, ?, ?)",
+                file_states)
+            if journal_cursor:
+                conn.execute(
+                    "INSERT OR REPLACE INTO journal_state (name, cursor) VALUES ('ssh', ?)",
+                    (journal_cursor,))
+            removed = remove_allowlisted(conn, self.allow)
+        listed_after = count_listed(conn)
+
+        failures = sum(sum(c) for c in self.counts.values())
+        print(f"Read {total_lines} new lines. Counted {failures} failures from "
+              f"{len(self.counts)} IPs (skipped {self.skipped} allowlisted or private). "
+              f"Newly listed: {listed_after - listed_before}. Total listed: {listed_after}."
+              + (f" Removed {removed} allowlisted IPs from the database." if removed else ""))
+        return listed_after - listed_before
+
+
+def expand(patterns):
+    """Expand space-separated paths/globs to existing files, no duplicates."""
+    seen = []
+    for pattern in patterns.split():
+        for path in sorted(glob.glob(pattern)):
+            if os.path.isfile(path) and path not in seen:
+                seen.append(path)
+    return seen
+
+
+def count_listed(conn):
+    return conn.execute("SELECT COUNT(*) FROM ips WHERE listed_at IS NOT NULL").fetchone()[0]
+
+
+def remove_allowlisted(conn, allow):
+    """Drop IPs that were counted before they were added to the allowlist."""
+    if not allow.networks:
+        return 0
+    doomed = [(ip,) for (ip,) in conn.execute("SELECT ip FROM ips")
+              if ipaddress.ip_address(ip) in allow]
+    conn.executemany("DELETE FROM ips WHERE ip = ?", doomed)
+    return len(doomed)
+
+
+def listed_ips(conn, allow=None):
+    rows = conn.execute("SELECT ip FROM ips WHERE listed_at IS NOT NULL")
+    ips = {ip for (ip,) in rows
+           if not (allow and ipaddress.ip_address(ip) in allow)}
+    return sorted(ips, key=ip_sort_key)
+
+
+# -------------------------------------------------------------------- cli
+
+@contextlib.contextmanager
+def scan_lock(db_path):
+    """Yield True if we got the lock, False if another run holds it."""
+    with open(db_path + ".lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+def load_config(path):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(DEFAULTS)
+    if path:
+        if not cfg.read(path):
+            if path != DEFAULT_CONFIG_PATH:
+                raise SystemExit(f"config file not found: {path}")
+    return cfg
+
+
+def warn(msg):
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("-c", "--config", default=DEFAULT_CONFIG_PATH)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("scan", help="read new log lines and update the database")
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub.add_parser("list", help="print listed IPs, one per line")
+    p = sub.add_parser("show", help="show counters for one IP")
+    p.add_argument("ip")
+    sub.add_parser("stats", help="show totals")
+    args = ap.parse_args(argv)
+
+    cfg = load_config(args.config)
+    db_path = cfg.get("general", "database")
+    conn = open_db(db_path)
+    try:
+        return run_command(args, cfg, db_path, conn)
+    finally:
+        conn.close()
+
+
+def run_command(args, cfg, db_path, conn):
+    if args.cmd == "scan":
+        with scan_lock(db_path) as locked:
+            if not locked:
+                print("Another run is in progress; skipping.")
+                return 0
+            Scanner(cfg, args.verbose).run(conn)
+    elif args.cmd == "list":
+        for ip in listed_ips(conn, Allowlist(cfg.get("general", "allowlist"))):
+            print(ip)
+    elif args.cmd == "show":
+        ip = normalize_ip(args.ip)
+        if not ip:
+            raise SystemExit(f"not an IP: {args.ip}")
+        row = conn.execute(
+            "SELECT ip, ssh_failures, http_failures, first_seen, last_seen, listed_at "
+            "FROM ips WHERE ip = ?", (str(ip),)).fetchone()
+        if not row:
+            print(f"{ip}: no failures recorded")
+        else:
+            print(f"{row[0]}: ssh={row[1]} http={row[2]} first_seen={row[3]} "
+                  f"last_seen={row[4]} listed={'yes, ' + row[5] if row[5] else 'no'}")
+    elif args.cmd == "stats":
+        total, ssh, http = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(ssh_failures),0), COALESCE(SUM(http_failures),0) FROM ips"
+        ).fetchone()
+        print(f"IPs seen: {total}\nListed: {count_listed(conn)}\n"
+              f"SSH failures: {ssh}\nHTTP failures: {http}\n"
+              f"Threshold: {cfg.getint('general', 'threshold')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

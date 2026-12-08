@@ -1,0 +1,304 @@
+"""Tests for ipblocklist.py. Run: python3 -m unittest discover -s tests"""
+
+import contextlib
+import io
+import ipaddress
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import textwrap
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import ipblocklist as ib  # noqa: E402
+
+AUTH_LOG = """\
+Dec  8 10:00:01 web sshd[1001]: Failed password for root from 45.10.0.1 port 51234 ssh2
+Dec  8 10:00:02 web sshd[1001]: Failed password for root from 45.10.0.1 port 51234 ssh2
+Dec  8 10:00:03 web sshd[1002]: Invalid user admin from 45.10.0.2 port 40000
+Dec  8 10:00:04 web sshd[1002]: Failed password for invalid user admin from 45.10.0.2 port 40000 ssh2
+Dec  8 10:00:05 web sshd[1003]: Accepted publickey for mike from 45.10.0.9 port 2222 ssh2
+Dec  8 10:00:06 web sshd[1004]: Connection closed by 45.10.0.3 port 1111 [preauth]
+Dec  8 10:00:07 web CRON[1005]: Failed password for root from 45.10.0.4 port 1 ssh2
+2026-12-08T10:00:08.000000+00:00 web sshd-session[1006]: Failed publickey for mike from 2a01:4f8::1 port 5555 ssh2
+Dec  8 10:00:09 web sshd[1007]: message repeated 2 times: [ Failed password for root from 45.10.0.1 port 51234 ssh2]
+"""
+
+HTTP_LOG = """\
+45.20.0.1 - - [08/Dec/2026:10:00:00 +0000] "GET /wp-login.php HTTP/1.1" 404 196 "-" "bot"
+45.20.0.1 - - [08/Dec/2026:10:00:01 +0000] "GET /.env HTTP/1.1" 404 196 "-" "bot"
+45.20.0.2 - - [08/Dec/2026:10:00:02 +0000] "GET / HTTP/1.1" 200 1024 "-" "Mozilla"
+45.20.0.3 - - [08/Dec/2026:10:00:03 +0000] "GET /favicon.ico HTTP/1.1" 404 0 "-" "Mozilla"
+example.com:443 45.20.0.4 - - [08/Dec/2026:10:00:04 +0000] "GET /x?a=1 HTTP/1.1" 404 10 "-" "curl"
+2a01:4f8::2 - - [08/Dec/2026:10:00:05 +0000] "GET /a\\"b HTTP/1.1" 404 10 "-" "x"
+45.20.0.5 - - [08/Dec/2026:10:00:06 +0000] "GET /secret HTTP/1.1" 401 10 "-" "x"
+"""
+
+
+class ParserTests(unittest.TestCase):
+    def ssh(self, line):
+        r = ib.parse_auth_log_line(line)
+        return (str(r[0]), r[1]) if r else None
+
+    def test_ssh_lines(self):
+        lines = AUTH_LOG.splitlines()
+        self.assertEqual(self.ssh(lines[0]), ("45.10.0.1", 1))
+        self.assertEqual(self.ssh(lines[2]), ("45.10.0.2", 1))
+        # Not double counted: the "Invalid user" line above already counts it.
+        self.assertIsNone(self.ssh(lines[3]))
+        self.assertIsNone(self.ssh(lines[4]))  # success
+        self.assertIsNone(self.ssh(lines[5]))  # not a login failure
+        self.assertIsNone(self.ssh(lines[6]))  # not sshd
+        self.assertEqual(self.ssh(lines[7]), ("2a01:4f8::1", 1))  # Debian 13, ISO time
+        self.assertEqual(self.ssh(lines[8]), ("45.10.0.1", 2))  # repeated message
+
+    def test_ssh_journal_message(self):
+        r = ib.parse_ssh_message("Failed password for root from ::ffff:45.10.0.7 port 22 ssh2")
+        self.assertEqual(str(r[0]), "45.10.0.7")  # IPv4-mapped becomes IPv4
+
+    def http(self, line, statuses=(404,)):
+        r = ib.parse_http_line(line, set(statuses), ["/favicon.ico", "/robots.txt"])
+        return str(r[0]) if r else None
+
+    def test_http_lines(self):
+        lines = HTTP_LOG.splitlines()
+        self.assertEqual(self.http(lines[0]), "45.20.0.1")
+        self.assertIsNone(self.http(lines[2]))  # 200
+        self.assertIsNone(self.http(lines[3]))  # ignored path
+        self.assertEqual(self.http(lines[4]), "45.20.0.4")  # vhost_combined
+        self.assertEqual(self.http(lines[5]), "2a01:4f8::2")  # escaped quote
+        self.assertIsNone(self.http(lines[6]))  # 401 off by default
+        self.assertEqual(self.http(lines[6], (401, 404)), "45.20.0.5")
+
+    def test_garbage(self):
+        self.assertIsNone(self.http("not a log line"))
+        self.assertIsNone(self.http('999.1.1.1 - - [x] "GET / HTTP/1.1" 404 1'))
+        self.assertIsNone(self.ssh("Dec 8 sshd[1]: Failed password for root from bogus port 1"))
+
+
+class ScanTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.auth = os.path.join(self.d, "auth.log")
+        self.access = os.path.join(self.d, "access.log")
+        self.allow = os.path.join(self.d, "allow.txt")
+        self.db = os.path.join(self.d, "db.sqlite")
+        self.conf = os.path.join(self.d, "config.ini")
+        self.write_config()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_config(self, **extra):
+        settings = {"ignore_private": "no", "ssh_source": "file", "statuses": "404"}
+        settings.update(extra)
+        with open(self.conf, "w") as f:
+            f.write(textwrap.dedent(f"""\
+                [general]
+                database = {self.db}
+                threshold = 3
+                allowlist = {self.allow}
+                ignore_private = {settings['ignore_private']}
+                [ssh]
+                source = {settings['ssh_source']}
+                log_files = {self.auth}
+                [http]
+                log_files = {self.d}/*access.log
+                statuses = {settings['statuses']}
+                """))
+
+    def append(self, path, text):
+        with open(path, "a") as f:
+            f.write(text)
+
+    def scan(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ib.main(["-c", self.conf, "scan"])
+        return out.getvalue()
+
+    def listed(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ib.main(["-c", self.conf, "list"])
+        return out.getvalue().split()
+
+    def counts(self, ip):
+        conn = sqlite3.connect(self.db)
+        row = conn.execute("SELECT ssh_failures, http_failures FROM ips WHERE ip=?", (ip,)).fetchone()
+        conn.close()
+        return row
+
+    def ssh_fail(self, ip, n=1):
+        return "".join(f"Dec  8 10:00:00 web sshd[1]: Failed password for root from {ip} port 1 ssh2\n"
+                       for _ in range(n))
+
+    def http_404(self, ip, n=1, path="/nope"):
+        return "".join(f'{ip} - - [08/Dec/2026:10:00:00 +0000] "GET {path} HTTP/1.1" 404 1 "-" "x"\n'
+                       for _ in range(n))
+
+    def test_sample_logs(self):
+        self.append(self.auth, AUTH_LOG)
+        self.append(self.access, HTTP_LOG)
+        self.scan()
+        # 45.10.0.1: 2 single + 1 line repeated twice = 4 -> listed.
+        self.assertEqual(self.counts("45.10.0.1"), (4, 0))
+        self.assertEqual(self.listed(), ["45.10.0.1"])
+
+    def test_threshold_and_mixed_sources(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 2))
+        self.append(self.access, self.http_404("45.1.1.2", 2))
+        self.scan()
+        self.assertEqual(self.listed(), [])
+        # Third failure, from the other source, tips both over.
+        self.append(self.access, self.http_404("45.1.1.1"))
+        self.append(self.auth, self.ssh_fail("45.1.1.2"))
+        self.scan()
+        self.assertEqual(self.listed(), ["45.1.1.1", "45.1.1.2"])
+
+    def test_rerun_does_not_double_count(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 2))
+        self.scan()
+        self.scan()
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (2, 0))
+        self.assertEqual(self.listed(), [])
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (3, 0))
+
+    def test_partial_line_waits(self):
+        line = self.ssh_fail("45.1.1.1")
+        self.append(self.auth, line[:30])
+        self.scan()
+        self.assertIsNone(self.counts("45.1.1.1"))
+        self.append(self.auth, line[30:])
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (1, 0))
+
+    def test_rotation_reads_rest_of_old_file(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))
+        self.scan()
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))  # written before rotation
+        os.rename(self.auth, self.auth + ".1")
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))  # new file
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (3, 0))
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (3, 0))
+
+    def test_truncation(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 2))
+        self.scan()
+        open(self.auth, "w").close()
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (3, 0))
+
+    def test_allowlist(self):
+        with open(self.allow, "w") as f:
+            f.write("# test machines\n45.9.9.9\n45.8.0.0/16  # office\nnot-an-ip\n")
+        self.append(self.auth, self.ssh_fail("45.9.9.9", 5) + self.ssh_fail("45.8.1.2", 5))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.scan()
+        self.assertIn("not an IP or CIDR", err.getvalue())
+        self.assertIsNone(self.counts("45.9.9.9"))
+        self.assertIsNone(self.counts("45.8.1.2"))
+        self.assertEqual(self.listed(), [])
+
+    def test_allowlist_added_later_removes_ip(self):
+        self.append(self.auth, self.ssh_fail("45.9.9.9", 3))
+        self.scan()
+        self.assertEqual(self.listed(), ["45.9.9.9"])
+        with open(self.allow, "w") as f:
+            f.write("45.9.9.9\n")
+        self.assertEqual(self.listed(), [])
+        self.scan()
+        self.assertIsNone(self.counts("45.9.9.9"))
+
+    def test_private_ignored_by_default(self):
+        self.write_config(ignore_private="yes")
+        self.append(self.auth, self.ssh_fail("192.168.1.5", 3) + self.ssh_fail("127.0.0.1", 3)
+                    + self.ssh_fail("8.8.4.4", 3))
+        self.scan()
+        self.assertEqual(self.listed(), ["8.8.4.4"])
+
+    def test_no_duplicates(self):
+        # Same addresses written different ways are one row.
+        self.append(self.auth, self.ssh_fail("45.1.1.1") + self.ssh_fail("::ffff:45.1.1.1"))
+        self.append(self.access, self.http_404("45.1.1.1"))
+        self.append(self.auth, self.ssh_fail("2A01:4F8:0::1") + self.ssh_fail("2a01:4f8::1", 2))
+        self.scan()
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 4))
+        self.scan()
+        conn = sqlite3.connect(self.db)
+        rows = conn.execute("SELECT ip FROM ips").fetchall()
+        conn.close()
+        self.assertEqual(sorted(r[0] for r in rows), ["2a01:4f8::1", "45.1.1.1"])
+        listed = self.listed()
+        self.assertEqual(listed, ["45.1.1.1", "2a01:4f8::1"])
+        self.assertEqual(len(listed), len(set(listed)))
+
+    def test_listed_never_expires(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        conn = sqlite3.connect(self.db)
+        first = conn.execute("SELECT listed_at FROM ips").fetchone()[0]
+        conn.close()
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))
+        self.scan()
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute("SELECT listed_at FROM ips").fetchone()[0], first)
+        conn.close()
+
+    def test_journald_with_cursor(self):
+        """A fake journalctl stands in for the real one."""
+        self.write_config(ssh_source="journald")
+        bindir = os.path.join(self.d, "bin")
+        os.mkdir(bindir)
+        argslog = os.path.join(self.d, "jargs")
+        fake = os.path.join(bindir, "journalctl")
+        with open(fake, "w") as f:
+            f.write(textwrap.dedent(f"""\
+                #!/bin/sh
+                echo "$@" >> {argslog}
+                case "$*" in *after-cursor*) exit 0;; esac
+                for i in 1 2 3; do
+                  echo '{{"__CURSOR":"c'$i'","MESSAGE":"Failed password for root from 45.7.7.7 port 22 ssh2"}}'
+                done
+                echo '{{"__CURSOR":"c4","MESSAGE":[73,110,118,97,108,105,100,32,117,115,101,114,32,120,32,102,114,111,109,32,52,53,46,55,46,55,46,56]}}'
+                """))
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = bindir + os.pathsep + old_path
+        try:
+            self.scan()
+            self.scan()
+        finally:
+            os.environ["PATH"] = old_path
+        self.assertEqual(self.counts("45.7.7.7"), (3, 0))
+        self.assertEqual(self.counts("45.7.7.8"), (1, 0))  # byte-array MESSAGE
+        with open(argslog) as f:
+            calls = f.read().splitlines()
+        self.assertNotIn("--after-cursor", calls[0])
+        self.assertIn("--after-cursor=c4", calls[1])
+        self.assertIn("SYSLOG_IDENTIFIER=sshd-session", calls[0])
+
+    def test_auto_falls_back_to_journald(self):
+        self.write_config(ssh_source="auto")
+        cfg = ib.load_config(self.conf)
+        self.assertEqual(ib.expand(cfg.get("ssh", "log_files")), [])  # no auth.log
+
+    def test_show_and_stats(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ib.main(["-c", self.conf, "show", "::ffff:45.1.1.1"])
+            ib.main(["-c", self.conf, "stats"])
+        self.assertIn("45.1.1.1: ssh=3 http=0", out.getvalue())
+        self.assertIn("Listed: 1", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

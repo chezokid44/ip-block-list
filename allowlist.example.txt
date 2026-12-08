@@ -1,0 +1,7 @@
+# Copy to /etc/ip-blocklist/allowlist.txt.
+# One IP or CIDR range per line. These are never counted or listed,
+# and are removed from the database on the next scan if already there.
+#
+# 203.0.113.10        # my test laptop
+# 198.51.100.0/24     # office network
+# 2001:db8:abcd::/48
