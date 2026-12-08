@@ -300,5 +300,90 @@ class ScanTests(unittest.TestCase):
         self.assertIn("Listed: 1", out.getvalue())
 
 
+class ExportTests(ScanTests):
+    """Reuses ScanTests' setup and helpers; only runs the tests below."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = os.path.join(self.d, "repo", "blocklist.txt")
+
+    def export(self, *extra):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ib.main(["-c", self.conf, "export", "-o", self.out, *extra])
+        return out.getvalue()
+
+    def read(self):
+        with open(self.out) as f:
+            return f.read()
+
+    def ip_lines(self):
+        return [l for l in self.read().splitlines() if not l.startswith("#")]
+
+    def test_export_sorted_unique_with_header(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.10", 3) + self.ssh_fail("2a01:4f8::1", 3)
+                    + self.ssh_fail("45.1.1.9", 3) + self.ssh_fail("::ffff:45.1.1.9", 2)
+                    + self.ssh_fail("45.1.1.11", 2))  # below threshold
+        self.append(self.access, self.http_404("45.1.1.10", 3))
+        self.scan()
+        self.assertIn("Wrote", self.export())
+        text = self.read()
+        self.assertTrue(text.startswith("# "))
+        self.assertIn("# Entries: 3", text)
+        self.assertTrue(text.endswith("\n"))
+        # Numeric order (45.1.1.9 before 45.1.1.10), IPv4 before IPv6.
+        self.assertEqual(self.ip_lines(), ["45.1.1.9", "45.1.1.10", "2a01:4f8::1"])
+
+    def test_export_unchanged_is_not_rewritten(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        self.export()
+        before = self.read()
+        os.utime(self.out, (1, 1))
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))  # already listed
+        self.scan()
+        self.assertIn("Unchanged", self.export())
+        self.assertEqual(self.read(), before)
+        self.assertEqual(os.stat(self.out).st_mtime, 1)
+        self.append(self.auth, self.ssh_fail("45.1.1.2", 3))
+        self.scan()
+        self.assertIn("Wrote", self.export())
+        self.assertEqual(self.ip_lines(), ["45.1.1.1", "45.1.1.2"])
+
+    def test_export_no_header(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        self.export()
+        self.export("--no-header")  # header change alone triggers a rewrite
+        self.assertEqual(self.read(), "45.1.1.1\n")
+
+    def test_export_empty(self):
+        self.scan()
+        self.export("--no-header")
+        self.assertEqual(self.read(), "\n")
+
+    def test_export_drops_allowlisted(self):
+        self.append(self.auth, self.ssh_fail("45.9.9.9", 3) + self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        self.export()
+        with open(self.allow, "w") as f:
+            f.write("45.9.9.0/24\n")
+        self.export()  # before the next scan too
+        self.assertEqual(self.ip_lines(), ["45.1.1.1"])
+
+    def test_export_cleans_up_on_failure(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        os.makedirs(self.out)  # a directory where the file should go
+        with self.assertRaises(OSError):
+            self.export()
+        self.assertEqual([f for f in os.listdir(os.path.dirname(self.out))
+                          if f.startswith(".blocklist-")], [])
+
+
+# ExportTests inherits ScanTests' test methods; don't run those twice.
+for _name in [n for n in vars(ScanTests) if n.startswith("test_")]:
+    setattr(ExportTests, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()

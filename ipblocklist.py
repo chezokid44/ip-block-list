@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IP blocklist scanner: log scanning and SQLite database.
+"""IP blocklist scanner: log scanning, SQLite database and text export.
 
 Reads SSH login failures (from /var/log/auth.log, or from journald when that
 file does not exist) and Apache/nginx access logs. It counts failures per IP
@@ -13,6 +13,8 @@ Usage:
   ipblocklist.py [-c CONFIG] list        print listed IPs, one per line
   ipblocklist.py [-c CONFIG] show IP     show the counters for one IP
   ipblocklist.py [-c CONFIG] stats       show totals
+  ipblocklist.py [-c CONFIG] export [-o FILE] [--no-header]
+                                         write listed IPs to blocklist.txt
 
 The default config path is /etc/ip-blocklist/config.ini. Every setting has a
 default, so the file is optional (see config.example.ini).
@@ -58,6 +60,13 @@ DEFAULTS = {
         "statuses": "404",
         # Paths browsers request on their own; a 404 on these is not counted.
         "ignore_paths": "/favicon.ico /robots.txt /apple-touch-icon*.png",
+    },
+    "export": {
+        # Put this inside your local copy of the git repo.
+        "output": "/var/lib/ip-blocklist/repo/blocklist/blocklist.txt",
+        # '#' comment lines at the top: title, count, last change time.
+        "header": "yes",
+        "title": "IP blocklist: IPs with 3 or more failed logins or 404 errors",
     },
 }
 
@@ -404,6 +413,67 @@ def listed_ips(conn, allow=None):
     return sorted(ips, key=ip_sort_key)
 
 
+# ----------------------------------------------------------------- export
+
+def export_blocklist(conn, path, allow=None, header=True, title=""):
+    """Write listed IPs to path, one per line, sorted, no duplicates.
+    The file is only rewritten when the set of IPs changes, so the header
+    time (and git) only change when the list does. The write is atomic: a
+    reader never sees a half-written file. Returns (changed, count)."""
+    ips = []
+    seen = set()
+    for text in listed_ips(conn, allow):
+        ip = normalize_ip(text)          # belt and braces: canonical form
+        if ip is None or str(ip) in seen:
+            continue
+        seen.add(str(ip))
+        ips.append(str(ip))
+    ips.sort(key=ip_sort_key)
+
+    if read_exported_ips(path) == ips and _has_header(path) == header:
+        return False, len(ips)
+
+    lines = []
+    if header:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if title:
+            lines.append(f"# {title}")
+        lines.append(f"# Entries: {len(ips)}")
+        lines.append(f"# Updated: {now}")
+    lines.extend(ips)
+
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".blocklist-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+    return True, len(ips)
+
+
+def read_exported_ips(path):
+    """The IP lines of an existing export, or None if there is none."""
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    except FileNotFoundError:
+        return None
+
+
+def _has_header(path):
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return f.read(1) == "#"
+    except FileNotFoundError:
+        return None
+
+
 # -------------------------------------------------------------------- cli
 
 @contextlib.contextmanager
@@ -441,6 +511,9 @@ def main(argv=None):
     p = sub.add_parser("show", help="show counters for one IP")
     p.add_argument("ip")
     sub.add_parser("stats", help="show totals")
+    p = sub.add_parser("export", help="write listed IPs to the blocklist text file")
+    p.add_argument("-o", "--output", help="file to write (default: [export] output)")
+    p.add_argument("--no-header", action="store_true", help="IPs only, no comment lines")
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -462,6 +535,13 @@ def run_command(args, cfg, db_path, conn):
     elif args.cmd == "list":
         for ip in listed_ips(conn, Allowlist(cfg.get("general", "allowlist"))):
             print(ip)
+    elif args.cmd == "export":
+        path = args.output or cfg.get("export", "output")
+        header = cfg.getboolean("export", "header") and not args.no_header
+        changed, count = export_blocklist(
+            conn, path, Allowlist(cfg.get("general", "allowlist")),
+            header, cfg.get("export", "title"))
+        print(f"{'Wrote' if changed else 'Unchanged:'} {path} ({count} IPs)")
     elif args.cmd == "show":
         ip = normalize_ip(args.ip)
         if not ip:
