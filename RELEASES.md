@@ -4,7 +4,7 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
-| v0.4.0 | Step 4: run as a service (survives reboot) | `0ca5fc2` |
+| v0.4.0 | Step 4: run as a service (survives reboot) | latest `main` when released |
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
