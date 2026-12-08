@@ -4,9 +4,21 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v0.4.0 | Step 4: run as a service (survives reboot) | `0ca5fc2` |
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v0.4.0: Step 4: run as a service (survives reboot)
+
+Adds systemd units in `systemd/` (setup steps in `systemd/README.md`).
+
+- `ip-blocklist-scan.timer`: scans 5 minutes after boot, then every hour.
+- `ip-blocklist-publish.timer`: uploads to GitHub once a day, and retries if the network is down.
+- Both catch up after a reboot if a run was missed while the machine was off.
+- Runs as an unprivileged `ip-blocklist` user (in the `adm` group) with systemd hardening and low CPU/IO priority.
+- The daily upload waits for an hourly scan to finish instead of being skipped.
+- A log the service can't read gives a clear warning instead of a crash.
 
 ## v0.3.0: Step 3: publish (daily upload to this repo)
 
