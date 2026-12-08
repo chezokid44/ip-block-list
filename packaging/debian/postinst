@@ -1,0 +1,61 @@
+#!/bin/sh
+set -e
+
+USER=ip-blocklist
+STATE=/var/lib/ip-blocklist
+KEY=/etc/ip-blocklist/deploy_key
+
+if [ "$1" = configure ]; then
+    # Service user: no login, no home of its own beyond the state directory.
+    if ! getent passwd "$USER" >/dev/null; then
+        adduser --system --group --home "$STATE" --no-create-home \
+                --shell /usr/sbin/nologin --quiet "$USER"
+    fi
+    # Read access to auth.log and the Apache/nginx logs, and to the journal.
+    for g in adm systemd-journal; do
+        if getent group "$g" >/dev/null; then
+            adduser --quiet "$USER" "$g" >/dev/null
+        fi
+    done
+
+    install -d -o "$USER" -g "$USER" -m 0750 "$STATE"
+
+    # Deploy key for pushing to GitHub. Made once, kept on upgrade.
+    if [ ! -e "$KEY" ]; then
+        ssh-keygen -q -t ed25519 -N '' -C "ip-blocklist@$(hostname)" -f "$KEY"
+        FIRST_INSTALL=1
+    fi
+    chown "$USER:$USER" "$KEY" "$KEY.pub"
+    chmod 0600 "$KEY"
+    chmod 0644 "$KEY.pub"
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        # The hourly scan starts right away. The daily upload is turned on by
+        # ip-blocklist-setup-repo once the deploy key is on GitHub, unless
+        # that has already been done (upgrade).
+        systemctl enable --now ip-blocklist-scan.timer >/dev/null 2>&1 || true
+        if [ -d "$STATE/repo/.git" ]; then
+            systemctl enable --now ip-blocklist-publish.timer >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ ! -d "$STATE/repo/.git" ]; then
+        cat <<MSG
+
+ip-blocklist is installed and scanning your logs every hour.
+
+To turn on the daily upload to GitHub:
+  1. Add this deploy key to your repo (Settings > Deploy keys > Add deploy
+     key) and tick "Allow write access":
+
+     $(cat "$KEY.pub")
+
+  2. Run:  sudo ip-blocklist-setup-repo
+
+Config: /etc/ip-blocklist/config.ini   Allowlist: /etc/ip-blocklist/allowlist.txt
+MSG
+    fi
+fi
+
+exit 0

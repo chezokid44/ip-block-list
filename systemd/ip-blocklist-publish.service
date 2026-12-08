@@ -9,7 +9,7 @@ StartLimitBurst=4
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/ip-blocklist/ipblocklist.py -c /etc/ip-blocklist/config.ini publish
+ExecStart=/usr/bin/python3 /usr/lib/ip-blocklist/ipblocklist.py -c /etc/ip-blocklist/config.ini publish
 # A network blip shouldn't cost a whole day: try again a few times.
 Restart=on-failure
 RestartSec=15min

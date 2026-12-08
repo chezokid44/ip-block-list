@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+if [ "$1" = purge ]; then
+    # Database, the git clone and the deploy key. The ip-blocklist user is
+    # left in place, as Debian policy recommends.
+    rm -rf /var/lib/ip-blocklist
+    rm -f /etc/ip-blocklist/deploy_key /etc/ip-blocklist/deploy_key.pub
+    rmdir /etc/ip-blocklist 2>/dev/null || true
+fi
+exit 0

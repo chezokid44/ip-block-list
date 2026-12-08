@@ -1,0 +1,50 @@
+#!/bin/sh
+# Clone the blocklist repo for the daily upload and turn the upload on.
+# Usage: sudo ip-blocklist-setup-repo [git@github.com:OWNER/REPO.git]
+set -e
+
+REPO=${1:-git@github.com:chezokid44/ip-block-list.git}
+USER=ip-blocklist
+STATE=/var/lib/ip-blocklist
+DIR=$STATE/repo
+KEY=/etc/ip-blocklist/deploy_key
+
+if [ "$(id -u)" != 0 ]; then
+    echo "Run this as root: sudo ip-blocklist-setup-repo" >&2
+    exit 1
+fi
+
+as_user() {
+    runuser -u "$USER" -- env HOME="$STATE" \
+        GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+        "$@"
+}
+
+if [ -d "$DIR/.git" ]; then
+    echo "Using the existing clone in $DIR"
+else
+    echo "Cloning $REPO into $DIR ..."
+    if ! as_user git clone --quiet "$REPO" "$DIR"; then
+        echo >&2
+        echo "Clone failed. Check that this deploy key is added to the repo:" >&2
+        cat "$KEY.pub" >&2
+        exit 1
+    fi
+fi
+
+echo "Checking the deploy key can push ..."
+if as_user git -C "$DIR" rev-parse --quiet --verify HEAD >/dev/null; then
+    # GitHub checks write access when a push connects, even a dry run.
+    if ! as_user git -C "$DIR" push --dry-run --quiet origin HEAD 2>/dev/null; then
+        echo "The deploy key can read the repo but not push. Tick \"Allow write" >&2
+        echo "access\" on the deploy key in the repo's settings, then run this again." >&2
+        exit 1
+    fi
+else
+    echo "The repo is empty, so write access will be checked on the first upload."
+fi
+
+systemctl enable --now ip-blocklist-publish.timer
+echo
+echo "Daily upload is on. Upload now with:  sudo systemctl start ip-blocklist-publish.service"
+systemctl list-timers 'ip-blocklist-*' --no-pager || true

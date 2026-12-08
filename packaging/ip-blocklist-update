@@ -1,0 +1,101 @@
+#!/usr/bin/python3
+"""Update ip-blocklist to the newest release on GitHub.
+
+Usage: sudo ip-blocklist-update [--check] [--force]
+
+Looks at the latest GitHub release, and if it is newer than the installed
+version, downloads its .deb, checks it against the .deb.sha256 file when the
+release has one, and installs it with apt (your config files are kept).
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+REPO = "chezokid44/ip-block-list"
+PACKAGE = "ip-blocklist"
+API = os.environ.get("IP_BLOCKLIST_RELEASE_API",  # override for testing
+                     f"https://api.github.com/repos/{REPO}/releases/latest")
+
+
+def fetch(url, accept="application/octet-stream"):
+    req = urllib.request.Request(url, headers={
+        "Accept": accept, "User-Agent": "ip-blocklist-update"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def installed_version():
+    r = subprocess.run(["dpkg-query", "-W", "-f=${Version}", PACKAGE],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def newer(a, b):
+    """True if version a is newer than version b (Debian rules)."""
+    return subprocess.run(["dpkg", "--compare-versions", a, "gt", b]).returncode == 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Update ip-blocklist from GitHub releases.")
+    ap.add_argument("--check", action="store_true", help="only say whether an update is available")
+    ap.add_argument("--force", action="store_true", help="reinstall even if already up to date")
+    args = ap.parse_args()
+
+    if not args.check and os.geteuid() != 0:
+        sys.exit("Run this as root: sudo ip-blocklist-update")
+
+    try:
+        release = json.loads(fetch(API, "application/vnd.github+json"))
+    except Exception as e:
+        sys.exit(f"Could not reach GitHub: {e}")
+    latest = release["tag_name"].lstrip("vV")
+    current = installed_version()
+    print(f"Installed: {current or 'not installed'}   Latest release: {latest}")
+
+    if current and not newer(latest, current) and not args.force:
+        print("Already up to date.")
+        return 0
+    if args.check:
+        print("An update is available. Install it with: sudo ip-blocklist-update")
+        return 0
+
+    assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
+    debs = [n for n in assets if n.startswith(PACKAGE + "_") and n.endswith(".deb")]
+    if not debs:
+        sys.exit(f"Release {release['tag_name']} has no {PACKAGE} .deb attached.")
+    name = debs[0]
+
+    print(f"Downloading {name} ...")
+    data = fetch(assets[name])
+    if name + ".sha256" in assets:
+        expected = fetch(assets[name + ".sha256"]).decode().split()[0].lower()
+        if hashlib.sha256(data).hexdigest() != expected:
+            sys.exit("Checksum does not match; not installing.")
+        print("Checksum OK.")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o755)        # apt's sandbox user must read the file
+        os.chmod(path, 0o644)
+        pkg = subprocess.run(["dpkg-deb", "-f", path, "Package"],
+                             capture_output=True, text=True).stdout.strip()
+        if pkg != PACKAGE:
+            sys.exit(f"Downloaded file is not the {PACKAGE} package; not installing.")
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        r = subprocess.run(["apt-get", "install", "-y", "--allow-downgrades",
+                            "-o", "Dpkg::Options::=--force-confold", path], env=env)
+        if r.returncode != 0:
+            sys.exit("apt-get install failed.")
+    print(f"Updated to {installed_version()}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

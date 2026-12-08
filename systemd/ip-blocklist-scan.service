@@ -5,7 +5,7 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/ip-blocklist/ipblocklist.py -c /etc/ip-blocklist/config.ini scan
+ExecStart=/usr/bin/python3 /usr/lib/ip-blocklist/ipblocklist.py -c /etc/ip-blocklist/config.ini scan
 User=ip-blocklist
 Group=ip-blocklist
 # Read access to auth.log, Apache/nginx logs (group adm) and the journal.

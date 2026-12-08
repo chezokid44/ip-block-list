@@ -126,25 +126,68 @@ It counts failures per IP in a small SQLite database. It remembers how far it
 has read in each log, so running it again never counts the same line twice,
 and it copes with log rotation.
 
-### Setup
+### Install
 
-See [`systemd/README.md`](systemd/README.md). It covers creating the service
-user, the config, a GitHub deploy key for uploads, and turning on the timers.
-Once it is set up:
+Download the `.deb` from the
+[latest release](https://github.com/chezokid44/ip-block-list/releases/latest)
+and install it:
+
+```sh
+sudo apt install ./ip-blocklist_1.0.0_all.deb
+```
+
+The package:
+
+- Installs the scanner, and the `ip-blocklist`, `ip-blocklist-setup-repo` and `ip-blocklist-update` commands.
+- Creates an `ip-blocklist` service user that is allowed to read the logs.
+- Puts the config and allowlist in `/etc/ip-blocklist/`.
+- Creates a GitHub deploy key and prints its public half.
+- Starts the hourly scan straight away.
+
+To turn on the daily upload:
+
+1. Add the printed key to the repo under **Settings > Deploy keys > Add deploy key**, and tick **Allow write access**. You can show the key again with `cat /etc/ip-blocklist/deploy_key.pub`.
+2. Run `sudo ip-blocklist-setup-repo`. It clones the repo into `/var/lib/ip-blocklist/repo`, checks that the key can push, and turns on the daily upload.
+
+After that, the timers run on their own:
 
 - **Scan:** 5 minutes after boot, then every hour.
 - **Upload:** once a day, it scans, exports and pushes `blocklist/blocklist.txt` to this repo.
 - **After a reboot:** runs missed while the machine was off happen as soon as it is back up.
 
-### Commands
+Check on them with `systemctl list-timers 'ip-blocklist-*'`. See
+[`systemd/README.md`](systemd/README.md) for more, or for installing without
+the package.
+
+### Update
 
 ```sh
-ipblocklist.py scan [-v]        # read new log lines, update the database
-ipblocklist.py list             # print listed IPs
-ipblocklist.py show 1.2.3.4     # failure counts for one IP
-ipblocklist.py stats            # totals
-ipblocklist.py export [-o FILE] # write the blocklist text file
-ipblocklist.py publish          # scan, export, commit and push
+sudo ip-blocklist-update           # install the newest release, if there is one
+ip-blocklist-update --check        # only check
+```
+
+This downloads the `.deb` from the latest GitHub release and checks it against
+the release's `.sha256` file. It then installs it with apt, keeping your config,
+allowlist, database and deploy key.
+
+### Uninstall
+
+`sudo apt remove ip-blocklist` stops the timers and keeps your data and config.
+`sudo apt purge ip-blocklist` also deletes the database, the clone, the deploy
+key and `/etc/ip-blocklist`.
+
+### Commands
+
+Run these as the service user, for example
+`sudo -u ip-blocklist ip-blocklist stats`:
+
+```sh
+ip-blocklist scan [-v]          # read new log lines, update the database
+ip-blocklist list               # print listed IPs
+ip-blocklist show 1.2.3.4       # failure counts for one IP
+ip-blocklist stats              # totals
+ip-blocklist export [-o FILE]   # write the blocklist text file
+ip-blocklist publish            # scan, export, commit and push
 ```
 
 Add `-c /path/to/config.ini` to use a config file other than `/etc/ip-blocklist/config.ini`.
@@ -186,6 +229,16 @@ next scan, and dropped from the next export.
 python3 -m unittest discover -s tests
 ```
 
+### Building the .deb (for a release)
+
+```sh
+packaging/build-deb.sh 1.0.0
+```
+
+This writes `dist/ip-blocklist_1.0.0_all.deb` and a `.sha256` file next to
+it. Attach both files to the GitHub release with the matching tag, so that
+`ip-blocklist-update` can find them.
+
 ## Repository layout
 
 ```
@@ -193,7 +246,8 @@ blocklist/blocklist.txt   the published list (updated daily by the bot)
 ipblocklist.py            the scanner (single file, standard library only)
 config.example.ini        example configuration
 allowlist.example.txt     example allowlist
-systemd/                  service and timer units, plus setup steps
+systemd/                  service and timer units, plus manual setup steps
+packaging/                .deb build script, maintainer scripts, setup and update commands
 tests/                    unit tests
 RELEASES.md               what changed in each release
 LICENSE                   MIT license

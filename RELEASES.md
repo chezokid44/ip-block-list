@@ -4,10 +4,26 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.0.0 | First full version: .deb installer and update command | latest `main` when released |
 | v0.4.0 | Step 4: run as a service (survives reboot) | latest `main` when released |
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.0.0: First full version: .deb installer and update command
+
+The first full version. Install it with the `.deb` attached to this release:
+
+```sh
+sudo apt install ./ip-blocklist_1.0.0_all.deb
+```
+
+- The package installs the scanner, systemd timers and config, and creates an unprivileged `ip-blocklist` user that can read the logs.
+- It creates a GitHub deploy key and starts the hourly scan straight away.
+- `sudo ip-blocklist-setup-repo` clones the repo, checks the key can push, and turns on the daily upload.
+- `sudo ip-blocklist-update` installs the newest release from GitHub. It checks the `.sha256` file and keeps your config and data.
+- `apt remove` stops the timers. `apt purge` also deletes the data and the deploy key.
+- `packaging/build-deb.sh VERSION` builds the package for future releases.
 
 ## v0.4.0: Step 4: run as a service (survives reboot)
 

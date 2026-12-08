@@ -1,0 +1,13 @@
+Package: ip-blocklist
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.7), git, openssh-client, adduser, systemd
+Maintainer: chezokid44 <137169907+chezokid44@users.noreply.github.com>
+Homepage: https://github.com/chezokid44/ip-block-list
+Description: build a public IP blocklist from failed SSH logins and HTTP 404s
+ Scans SSH (auth.log or journald) and Apache/nginx access logs, counts
+ failures per IP in SQLite, lists an IP after 3 failures, and pushes the
+ list to a git repository once a day. Runs from systemd timers as an
+ unprivileged ip-blocklist user.
