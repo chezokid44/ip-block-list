@@ -196,4 +196,12 @@ allowlist.example.txt     example allowlist
 systemd/                  service and timer units, plus setup steps
 tests/                    unit tests
 RELEASES.md               what changed in each release
+LICENSE                   MIT license
 ```
+
+## License
+
+[MIT](LICENSE). This covers the code and the blocklist itself: anyone may use,
+copy or redistribute them, including commercially, as long as the copyright
+notice is kept. The list is provided as is, with no warranty. Check it suits
+your network before blocking with it.
