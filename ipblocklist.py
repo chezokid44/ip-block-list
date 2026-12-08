@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IP blocklist scanner: log scanning, SQLite database and text export.
+"""IP blocklist scanner: log scanning, SQLite database, export and git upload.
 
 Reads SSH login failures (from /var/log/auth.log, or from journald when that
 file does not exist) and Apache/nginx access logs. It counts failures per IP
@@ -15,6 +15,9 @@ Usage:
   ipblocklist.py [-c CONFIG] stats       show totals
   ipblocklist.py [-c CONFIG] export [-o FILE] [--no-header]
                                          write listed IPs to blocklist.txt
+  ipblocklist.py [-c CONFIG] publish [--no-scan] [-v]
+                                         scan, export, then commit and push the
+                                         blocklist to its git repo
 
 The default config path is /etc/ip-blocklist/config.ini. Every setting has a
 default, so the file is optional (see config.example.ini).
@@ -30,6 +33,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -67,6 +71,17 @@ DEFAULTS = {
         # '#' comment lines at the top: title, count, last change time.
         "header": "yes",
         "title": "IP blocklist: IPs with 3 or more failed logins or 404 errors",
+    },
+    "git": {
+        # The repo is the git clone that contains [export] output.
+        "remote": "origin",
+        "branch": "main",
+        "author_name": "IP Blocklist Bot",
+        "author_email": "ip-blocklist@localhost",
+        # Private key of a GitHub deploy key with write access. Leave empty
+        # to use root's normal SSH setup or a credential helper.
+        "ssh_key": "",
+        "timeout": "300",
     },
 }
 
@@ -474,6 +489,123 @@ def _has_header(path):
         return None
 
 
+# -------------------------------------------------------------------- git
+
+class GitError(Exception):
+    pass
+
+
+class Git:
+    def __init__(self, repo, cfg):
+        self.repo = repo
+        self.timeout = cfg.getint("git", "timeout")
+        self.env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+        key = cfg.get("git", "ssh_key").strip()
+        if key:
+            self.env["GIT_SSH_COMMAND"] = (
+                f"ssh -i {shlex.quote(key)} -o IdentitiesOnly=yes -o BatchMode=yes "
+                "-o StrictHostKeyChecking=accept-new")
+        self.identity = ["-c", f"user.name={cfg.get('git', 'author_name')}",
+                         "-c", f"user.email={cfg.get('git', 'author_email')}"]
+
+    def __call__(self, *args, check=True):
+        try:
+            r = subprocess.run(["git", "-C", self.repo, *self.identity, *args],
+                               capture_output=True, text=True, env=self.env,
+                               timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            raise GitError(f"git {args[0]} timed out after {self.timeout}s")
+        if check and r.returncode != 0:
+            raise GitError(f"git {' '.join(args)} failed: "
+                           f"{(r.stderr or r.stdout).strip()}")
+        return r
+
+    def ok(self, *args):
+        return self(*args, check=False).returncode == 0
+
+
+def repo_root(path):
+    directory = os.path.dirname(os.path.abspath(path))
+    while not os.path.isdir(directory):  # the folder is made on first export
+        directory = os.path.dirname(directory)
+    r = subprocess.run(["git", "-C", directory, "rev-parse", "--show-toplevel"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise GitError(f"{directory} is not inside a git clone. Clone your "
+                       "repo there first (see [export] output).")
+    return r.stdout.strip()
+
+
+def publish(conn, cfg, log=print):
+    """Export the blocklist into its git clone, commit if it changed and
+    push. Safe to rerun: a commit that failed to push is pushed next time.
+    Returns a one-line summary."""
+    path = os.path.abspath(cfg.get("export", "output"))
+    remote, branch = cfg.get("git", "remote"), cfg.get("git", "branch")
+    repo = repo_root(path)
+    git = Git(repo, cfg)
+    rel = os.path.relpath(path, repo)
+
+    current = git("symbolic-ref", "--short", "HEAD").stdout.strip()
+    if current != branch:
+        raise GitError(f"{repo} is on branch {current!r}, expected {branch!r} "
+                       "([git] branch)")
+
+    # Catch up with the remote first (for example a README you edited on
+    # GitHub). A brand-new empty repo has no branch yet; that is fine.
+    git("fetch", "--quiet", remote)
+    remote_ref = f"refs/remotes/{remote}/{branch}"
+    remote_exists = git.ok("rev-parse", "--verify", "--quiet", remote_ref)
+    has_commits = git.ok("rev-parse", "--verify", "--quiet", "HEAD")
+    if remote_exists:
+        if has_commits:
+            _rebase(git, remote_ref)
+        else:
+            git("reset", "--quiet", "--hard", remote_ref)
+
+    # What is committed now, to describe the change in the commit message.
+    shown = git("show", f"HEAD:{rel}", check=False) if has_commits or remote_exists else None
+    before = ({l.strip() for l in shown.stdout.splitlines()
+               if l.strip() and not l.startswith("#")}
+              if shown is not None and shown.returncode == 0 else set())
+    changed, count = export_blocklist(
+        conn, path, Allowlist(cfg.get("general", "allowlist")),
+        cfg.getboolean("export", "header"), cfg.get("export", "title"))
+    after = set(read_exported_ips(path) or [])
+
+    git("add", "--", rel)
+    committed = False
+    if not git.ok("diff", "--cached", "--quiet", "--", rel):
+        added, removed = len(after - before), len(before - after)
+        msg = f"Update blocklist: {count} IPs (+{added} -{removed})"
+        git("commit", "--quiet", "-m", msg, "--", rel)
+        committed = True
+        log(msg)
+
+    if not git.ok("rev-parse", "--verify", "--quiet", "HEAD"):
+        return "Nothing to publish yet."
+    ahead = (int(git("rev-list", "--count", f"{remote_ref}..HEAD").stdout)
+             if remote_exists else 1)
+    if not ahead:
+        return f"Blocklist unchanged ({count} IPs); nothing to push."
+
+    if not git.ok("push", "--quiet", remote, f"HEAD:refs/heads/{branch}"):
+        # Someone pushed in between: catch up once and try again.
+        git("fetch", "--quiet", remote)
+        _rebase(git, remote_ref)
+        git("push", "--quiet", remote, f"HEAD:refs/heads/{branch}")
+    git("branch", "--quiet", f"--set-upstream-to={remote}/{branch}", check=False)
+    return (f"Pushed {'new' if committed else 'earlier'} blocklist commit "
+            f"to {remote}/{branch} ({count} IPs).")
+
+
+def _rebase(git, onto):
+    if not git.ok("rebase", "--quiet", "--autostash", onto):
+        git("rebase", "--abort", check=False)
+        raise GitError(f"could not rebase local commits onto {onto}; "
+                       "fix the clone by hand")
+
+
 # -------------------------------------------------------------------- cli
 
 @contextlib.contextmanager
@@ -514,6 +646,9 @@ def main(argv=None):
     p = sub.add_parser("export", help="write listed IPs to the blocklist text file")
     p.add_argument("-o", "--output", help="file to write (default: [export] output)")
     p.add_argument("--no-header", action="store_true", help="IPs only, no comment lines")
+    p = sub.add_parser("publish", help="scan, export, commit and push to the git repo")
+    p.add_argument("--no-scan", action="store_true", help="skip the scan, just export and push")
+    p.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -526,12 +661,19 @@ def main(argv=None):
 
 
 def run_command(args, cfg, db_path, conn):
-    if args.cmd == "scan":
+    if args.cmd in ("scan", "publish"):
         with scan_lock(db_path) as locked:
             if not locked:
                 print("Another run is in progress; skipping.")
                 return 0
-            Scanner(cfg, args.verbose).run(conn)
+            if args.cmd == "scan" or not args.no_scan:
+                Scanner(cfg, args.verbose).run(conn)
+            if args.cmd == "publish":
+                try:
+                    print(publish(conn, cfg))
+                except GitError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 1
     elif args.cmd == "list":
         for ip in listed_ips(conn, Allowlist(cfg.get("general", "allowlist"))):
             print(ip)

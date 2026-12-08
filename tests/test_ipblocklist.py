@@ -385,5 +385,124 @@ for _name in [n for n in vars(ScanTests) if n.startswith("test_")]:
     setattr(ExportTests, _name, None)
 
 
+def run_git(*args, cwd=None):
+    import subprocess
+    return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@t",
+                           "-c", "init.defaultBranch=main", *args],
+                          cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+class PublishTests(ScanTests):
+    """publish against a local bare repo standing in for GitHub."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote = os.path.join(self.d, "remote.git")
+        self.clone = os.path.join(self.d, "repo")
+        run_git("init", "--bare", "-b", "main", self.remote)
+        run_git("clone", "-q", self.remote, self.clone)  # empty, like the real one
+        # Its own folder in the repo, like the real layout.
+        self.out = os.path.join(self.clone, "blocklist", "blocklist.txt")
+        with open(self.conf, "a") as f:
+            f.write(f"[export]\noutput = {self.out}\n")
+
+    def publish(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ib.main(["-c", self.conf, "publish", *extra])
+        return rc, out.getvalue() + err.getvalue()
+
+    def remote_log(self):
+        return run_git("--git-dir", self.remote, "log", "--format=%s", "main").splitlines()
+
+    def remote_file(self):
+        text = run_git("--git-dir", self.remote, "show", "main:blocklist/blocklist.txt")
+        return [l for l in text.splitlines() if not l.startswith("#")]
+
+    def test_first_publish_into_empty_repo(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        rc, out = self.publish()  # scans first
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Pushed new", out)
+        self.assertEqual(self.remote_log(), ["Update blocklist: 1 IPs (+1 -0)"])
+        self.assertEqual(self.remote_file(), ["45.1.1.1"])
+
+    def test_no_change_no_commit(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish()
+        rc, out = self.publish()
+        self.assertIn("nothing to push", out)
+        self.assertEqual(len(self.remote_log()), 1)
+        self.append(self.auth, self.ssh_fail("45.1.1.2", 3) + self.ssh_fail("45.1.1.3", 3))
+        self.publish()
+        self.assertEqual(self.remote_log()[0], "Update blocklist: 3 IPs (+2 -0)")
+        self.assertEqual(self.remote_file(), ["45.1.1.1", "45.1.1.2", "45.1.1.3"])
+
+    def test_no_scan_flag(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish("--no-scan")
+        self.assertEqual(self.remote_file(), [])
+
+    def test_keeps_other_changes_on_github(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish()
+        # Someone adds a README on GitHub.
+        other = os.path.join(self.d, "other")
+        run_git("clone", "-q", self.remote, other)
+        with open(os.path.join(other, "README.md"), "w") as f:
+            f.write("hi\n")
+        run_git("add", "README.md", cwd=other)
+        run_git("commit", "-qm", "Add README", cwd=other)
+        run_git("push", "-q", cwd=other)
+        self.append(self.auth, self.ssh_fail("45.1.1.2", 3))
+        rc, out = self.publish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.remote_log()[:2],
+                         ["Update blocklist: 2 IPs (+1 -0)", "Add README"])
+        self.assertTrue(os.path.exists(os.path.join(self.clone, "README.md")))
+
+    def test_failed_push_is_retried_next_run(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish()
+        moved = self.remote + ".away"
+        os.rename(self.remote, moved)  # GitHub unreachable
+        self.append(self.auth, self.ssh_fail("45.1.1.2", 3))
+        rc, out = self.publish()
+        self.assertEqual(rc, 1)
+        self.assertIn("error:", out)
+        os.rename(moved, self.remote)
+        rc, out = self.publish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.remote_file(), ["45.1.1.1", "45.1.1.2"])
+
+    def test_allowlist_removal_is_published(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3) + self.ssh_fail("45.9.9.9", 3))
+        self.publish()
+        with open(self.allow, "w") as f:
+            f.write("45.9.9.9\n")
+        self.publish()
+        self.assertEqual(self.remote_log()[0], "Update blocklist: 1 IPs (+0 -1)")
+        self.assertEqual(self.remote_file(), ["45.1.1.1"])
+
+    def test_not_a_git_clone(self):
+        self.write_config()
+        with open(self.conf, "a") as f:
+            f.write(f"[export]\noutput = {self.d}/plain/blocklist.txt\n")
+        os.mkdir(os.path.join(self.d, "plain"))
+        rc, out = self.publish()
+        self.assertEqual(rc, 1)
+        self.assertIn("not inside a git clone", out)
+
+    def test_wrong_branch(self):
+        run_git("checkout", "-q", "-b", "other", cwd=self.clone)
+        rc, out = self.publish()
+        self.assertEqual(rc, 1)
+        self.assertIn("expected 'main'", out)
+
+
+for _name in [n for n in vars(ScanTests) if n.startswith("test_")]:
+    setattr(PublishTests, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()
