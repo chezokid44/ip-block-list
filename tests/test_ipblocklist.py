@@ -290,6 +290,38 @@ class ScanTests(unittest.TestCase):
         cfg = ib.load_config(self.conf)
         self.assertEqual(ib.expand(cfg.get("ssh", "log_files")), [])  # no auth.log
 
+    def test_unreadable_log_is_a_warning(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.append(self.access, self.http_404("45.1.1.2", 3))
+        real = ib.read_log_file
+        def fake(conn, path, on_line):
+            if path == self.auth:
+                raise PermissionError(13, "Permission denied")
+            return real(conn, path, on_line)
+        ib.read_log_file = fake
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = ib.main(["-c", self.conf, "scan"])
+        finally:
+            ib.read_log_file = real
+        self.assertEqual(rc, 1)
+        self.assertIn("adm group", err.getvalue())
+        self.assertEqual(self.listed(), ["45.1.1.2"])  # other logs still read
+        self.scan()  # readable again: nothing was skipped for good
+        self.assertEqual(self.listed(), ["45.1.1.1", "45.1.1.2"])
+
+    def test_lock_waits_then_gives_up(self):
+        import fcntl, threading
+        self.scan()  # creates the database
+        with open(self.db + ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with ib.scan_lock(self.db, wait=1) as got:
+                self.assertFalse(got)
+            threading.Timer(0.5, held.close).start()
+            with ib.scan_lock(self.db, wait=10) as got:
+                self.assertTrue(got)
+
     def test_show_and_stats(self):
         self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
         self.scan()

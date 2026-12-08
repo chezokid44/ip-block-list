@@ -1,0 +1,12 @@
+[Unit]
+Description=IP blocklist: daily upload to GitHub
+Documentation=https://github.com/chezokid44/ip-block-list
+
+[Timer]
+OnCalendar=daily
+# If the box was off at midnight, upload as soon as it is back up.
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

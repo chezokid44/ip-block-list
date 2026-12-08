@@ -37,6 +37,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 import sqlite3
@@ -325,6 +326,7 @@ class Scanner:
         self.ignore_paths = cfg.get("http", "ignore_paths").split()
         self.counts = defaultdict(lambda: [0, 0])  # ip -> [ssh, http]
         self.skipped = 0
+        self.errors = 0
 
     def log(self, msg):
         if self.verbose:
@@ -339,6 +341,19 @@ class Scanner:
             return
         self.counts[str(ip)][kind] += count
 
+    def _read(self, conn, path, on_line, file_states, label):
+        """Read one log file; a file we may not read is a warning, not a crash."""
+        try:
+            n, state = read_log_file(conn, path, on_line)
+        except OSError as e:
+            warn(f"cannot read {path}: {e.strerror}. The service user needs "
+                 "to be in the adm group.")
+            self.errors += 1
+            return 0
+        file_states.append(state)
+        self.log(f"{label} {path}: {n} new lines")
+        return n
+
     def run(self, conn):
         file_states, journal_cursor = [], None
         total_lines = 0
@@ -351,14 +366,17 @@ class Scanner:
             on_line = lambda l: self.add(parse_auth_log_line(l), 0)
             if source == "file":
                 for path in files:
-                    n, state = read_log_file(conn, path, on_line)
-                    file_states.append(state)
+                    n = self._read(conn, path, on_line, file_states, "ssh ")
                     total_lines += n
-                    self.log(f"ssh  {path}: {n} new lines")
             elif source == "journald":
                 ids = self.cfg.get("ssh", "journal_identifiers").split()
-                n, journal_cursor = read_journal(
-                    conn, ids, lambda m: self.add(parse_ssh_message(m), 0))
+                try:
+                    n, journal_cursor = read_journal(
+                        conn, ids, lambda m: self.add(parse_ssh_message(m), 0))
+                except (OSError, RuntimeError) as e:
+                    warn(f"cannot read the journal: {e}")
+                    self.errors += 1
+                    n = 0
                 total_lines += n
                 self.log(f"ssh  journald: {n} new entries")
             else:
@@ -368,10 +386,7 @@ class Scanner:
             on_line = lambda l: self.add(
                 parse_http_line(l, self.statuses, self.ignore_paths), 1)
             for path in expand(self.cfg.get("http", "log_files")):
-                n, state = read_log_file(conn, path, on_line)
-                file_states.append(state)
-                total_lines += n
-                self.log(f"http {path}: {n} new lines")
+                total_lines += self._read(conn, path, on_line, file_states, "http")
 
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         listed_before = count_listed(conn)
@@ -531,8 +546,13 @@ def repo_root(path):
     r = subprocess.run(["git", "-C", directory, "rev-parse", "--show-toplevel"],
                        capture_output=True, text=True)
     if r.returncode != 0:
+        reason = r.stderr.strip().splitlines()[0] if r.stderr.strip() else ""
+        if "dubious ownership" in r.stderr:
+            raise GitError(f"the git clone at {directory} is owned by another "
+                           "user. Run: chown -R ip-blocklist: <clone> "
+                           f"({reason})")
         raise GitError(f"{directory} is not inside a git clone. Clone your "
-                       "repo there first (see [export] output).")
+                       f"repo there first (see [export] output). ({reason})")
     return r.stdout.strip()
 
 
@@ -609,14 +629,21 @@ def _rebase(git, onto):
 # -------------------------------------------------------------------- cli
 
 @contextlib.contextmanager
-def scan_lock(db_path):
-    """Yield True if we got the lock, False if another run holds it."""
+def scan_lock(db_path, wait=1800):
+    """Yield True once we hold the lock, or False if another run still holds
+    it after `wait` seconds. Waiting (not skipping) matters: the daily
+    publish must not be lost because the hourly scan happened to be running."""
+    deadline = time.monotonic() + wait
     with open(db_path + ".lock", "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(1)
         yield True
 
 def load_config(path):
@@ -664,10 +691,16 @@ def run_command(args, cfg, db_path, conn):
     if args.cmd in ("scan", "publish"):
         with scan_lock(db_path) as locked:
             if not locked:
-                print("Another run is in progress; skipping.")
-                return 0
+                print("error: another run held the lock for 30 minutes; giving up.",
+                      file=sys.stderr)
+                return 1
+            scan_errors = 0
             if args.cmd == "scan" or not args.no_scan:
-                Scanner(cfg, args.verbose).run(conn)
+                scanner = Scanner(cfg, args.verbose)
+                scanner.run(conn)
+                scan_errors = scanner.errors
+            if args.cmd == "scan" and scan_errors:
+                return 1
             if args.cmd == "publish":
                 try:
                     print(publish(conn, cfg))

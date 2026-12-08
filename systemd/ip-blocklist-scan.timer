@@ -1,0 +1,14 @@
+[Unit]
+Description=IP blocklist: hourly log scan
+Documentation=https://github.com/chezokid44/ip-block-list
+
+[Timer]
+# 5 minutes after every boot, then every hour.
+OnBootSec=5min
+OnCalendar=hourly
+# If the box was off when a scan was due, run it when it comes back.
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

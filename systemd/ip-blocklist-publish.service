@@ -1,0 +1,38 @@
+[Unit]
+Description=IP blocklist: scan, export and push blocklist.txt to GitHub
+Documentation=https://github.com/chezokid44/ip-block-list
+Wants=network-online.target
+After=network-online.target
+# Retry at most 4 times in 2 hours (then wait for tomorrow's run).
+StartLimitIntervalSec=2h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/ip-blocklist/ipblocklist.py -c /etc/ip-blocklist/config.ini publish
+# A network blip shouldn't cost a whole day: try again a few times.
+Restart=on-failure
+RestartSec=15min
+User=ip-blocklist
+Group=ip-blocklist
+# Read access to auth.log, Apache/nginx logs (group adm) and the journal.
+SupplementaryGroups=adm systemd-journal
+Environment=HOME=/var/lib/ip-blocklist
+StateDirectory=ip-blocklist
+StateDirectoryMode=0750
+# Be gentle on a low-powered machine.
+Nice=10
+IOSchedulingClass=idle
+# Hardening: read-only system, writable state directory only.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
