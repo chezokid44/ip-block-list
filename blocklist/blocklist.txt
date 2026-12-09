@@ -1,5 +1,6 @@
 # IP blocklist: IPs with 3 or more failed logins or 404 errors
-# Entries: 2
-# Updated: 2026-12-09 21:24:25 UTC
+# Entries: 3
+# Updated: 2026-12-09 22:09:29 UTC
+92.118.39.71
 167.99.207.13
 195.178.110.228
