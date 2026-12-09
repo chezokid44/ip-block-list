@@ -19,6 +19,9 @@ if [ "$1" = configure ]; then
     done
 
     install -d -o "$USER" -g "$USER" -m 0750 "$STATE"
+    # Files made by running ip-blocklist as root in 1.0.0 would stop the
+    # timers (which run as $USER) from writing. Hand everything back.
+    chown -R "$USER:$USER" "$STATE"
 
     # Deploy key for pushing to GitHub. Made once, kept on upgrade.
     if [ ! -e "$KEY" ]; then

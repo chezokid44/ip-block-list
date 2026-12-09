@@ -4,11 +4,20 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.0.1 | Fix: database error when run without sudo | latest `main` when released |
 | v1.0.0 | First full version: .deb installer and update command | latest `main` when released |
 | v0.4.0 | Step 4: run as a service (survives reboot) | latest `main` when released |
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.0.1: Fix: database error when run without sudo
+
+- Running `ip-blocklist` as a normal user now gives a clear message saying to use `sudo`, instead of a Python traceback.
+- `sudo ip-blocklist ...` now switches to the `ip-blocklist` user. In 1.0.0, running it as root could create a root-owned database that the timers could then not write to.
+- Upgrading repairs the ownership of `/var/lib/ip-blocklist` if 1.0.0 was run as root.
+
+Update with `sudo ip-blocklist-update`, or install the `.deb` from this release.
 
 ## v1.0.0: First full version: .deb installer and update command
 

@@ -32,6 +32,7 @@ import glob
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shlex
 import subprocess
@@ -217,10 +218,17 @@ ON CONFLICT(ip) DO UPDATE SET
 
 
 def open_db(path):
-    if os.path.dirname(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-    conn = sqlite3.connect(path)
-    conn.executescript(SCHEMA)
+    try:
+        if os.path.dirname(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        conn = sqlite3.connect(path)
+        conn.executescript(SCHEMA)
+    except (OSError, sqlite3.Error) as e:
+        hint = ""
+        if os.geteuid() != 0:
+            hint = (" The database belongs to the ip-blocklist user; run the "
+                    "command with sudo, for example: sudo ip-blocklist stats")
+        raise SystemExit(f"error: cannot open the database {path}: {e}.{hint}")
     return conn
 
 
@@ -660,6 +668,27 @@ def warn(msg):
     print(f"warning: {msg}", file=sys.stderr)
 
 
+SERVICE_USER = "ip-blocklist"
+
+
+def drop_to_service_user():
+    """When started as root (for example with sudo), carry on as the
+    ip-blocklist service user, so that files the command creates (database,
+    lock, git commits) stay owned by the user the timers run as. Does nothing
+    if that user does not exist (a manual install that runs as root)."""
+    if os.geteuid() != 0 or os.environ.get("IP_BLOCKLIST_STAY_ROOT"):
+        return
+    try:
+        pw = pwd.getpwnam(SERVICE_USER)
+    except KeyError:
+        return
+    os.initgroups(SERVICE_USER, pw.pw_gid)  # adm, systemd-journal
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    os.environ["HOME"] = pw.pw_dir
+    os.environ["USER"] = os.environ["LOGNAME"] = SERVICE_USER
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("-c", "--config", default=DEFAULT_CONFIG_PATH)
@@ -678,6 +707,7 @@ def main(argv=None):
     p.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
+    drop_to_service_user()
     cfg = load_config(args.config)
     db_path = cfg.get("general", "database")
     conn = open_db(db_path)

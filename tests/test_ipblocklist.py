@@ -14,6 +14,9 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import ipblocklist as ib  # noqa: E402
 
+# Tests run as whatever user they run as; never switch to the service user.
+os.environ["IP_BLOCKLIST_STAY_ROOT"] = "1"
+
 AUTH_LOG = """\
 Dec  8 10:00:01 web sshd[1001]: Failed password for root from 45.10.0.1 port 51234 ssh2
 Dec  8 10:00:02 web sshd[1001]: Failed password for root from 45.10.0.1 port 51234 ssh2
@@ -321,6 +324,43 @@ class ScanTests(unittest.TestCase):
             threading.Timer(0.5, held.close).start()
             with ib.scan_lock(self.db, wait=10) as got:
                 self.assertTrue(got)
+
+    def test_unopenable_database_is_a_clear_error(self):
+        blocker = os.path.join(self.d, "not-a-dir")
+        open(blocker, "w").close()
+        self.write_config()
+        with open(self.conf) as f:
+            text = f.read().replace(f"database = {self.db}", f"database = {blocker}/x.db")
+        with open(self.conf, "w") as f:
+            f.write(text)
+        with self.assertRaises(SystemExit) as cm:
+            ib.main(["-c", self.conf, "stats"])
+        self.assertIn("cannot open the database", str(cm.exception))
+
+    def test_drop_to_service_user(self):
+        from unittest import mock
+        fake = mock.Mock(pw_uid=1234, pw_gid=1235, pw_dir="/var/lib/ip-blocklist")
+        env = {k: v for k, v in os.environ.items() if k != "IP_BLOCKLIST_STAY_ROOT"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch("os.geteuid", return_value=0), \
+             mock.patch("pwd.getpwnam", return_value=fake), \
+             mock.patch("os.initgroups") as initgroups, \
+             mock.patch("os.setgid") as setgid, mock.patch("os.setuid") as setuid:
+            ib.drop_to_service_user()
+            self.assertEqual(os.environ["HOME"], "/var/lib/ip-blocklist")
+        initgroups.assert_called_once_with("ip-blocklist", 1235)
+        setgid.assert_called_once_with(1235)
+        setuid.assert_called_once_with(1234)
+        # Not root, or no such user: nothing happens.
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch("os.geteuid", return_value=1000), mock.patch("os.setuid") as setuid:
+            ib.drop_to_service_user()
+        setuid.assert_not_called()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch("os.geteuid", return_value=0), \
+             mock.patch("pwd.getpwnam", side_effect=KeyError), mock.patch("os.setuid") as setuid:
+            ib.drop_to_service_user()
+        setuid.assert_not_called()
 
     def test_show_and_stats(self):
         self.append(self.auth, self.ssh_fail("45.1.1.1", 3))

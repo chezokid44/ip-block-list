@@ -178,8 +178,9 @@ key and `/etc/ip-blocklist`.
 
 ### Commands
 
-Run these as the service user, for example
-`sudo -u ip-blocklist ip-blocklist stats`:
+Run these with `sudo`, for example `sudo ip-blocklist stats`. Started as
+root, the command switches to the `ip-blocklist` user, so the files it creates
+stay usable by the timers.
 
 ```sh
 ip-blocklist scan [-v]          # read new log lines, update the database
