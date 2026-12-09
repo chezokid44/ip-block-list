@@ -108,6 +108,7 @@ class ScanTests(unittest.TestCase):
                 [ssh]
                 source = {settings['ssh_source']}
                 log_files = {self.auth}
+                watch_users_file = {self.d}/watch-users.txt
                 [http]
                 log_files = {self.d}/*access.log
                 statuses = {settings['statuses']}
@@ -417,6 +418,79 @@ class ScanTests(unittest.TestCase):
         with open(self.allow) as f:
             self.assertEqual(f.read(), "45.1.1.1\n")
         self.assertEqual(stat.S_IMODE(os.stat(self.allow).st_mode), 0o644)
+
+    def closed(self, user, ip, pid, how="Connection closed by"):
+        return (f"Dec  9 10:00:00 web sshd[{pid}]: {how} authenticating user {user} "
+                f"{ip} port 4242 [preauth]\n")
+
+    def test_watched_users_count_without_failed_lines(self):
+        self.run_cli("users", "add", "root", "admin")
+        # Key-only server: bots trying root leave only a "closed" line.
+        self.append(self.auth, self.closed("root", "45.1.1.1", 101)
+                    + self.closed("root", "45.1.1.1", 102, "Disconnected from")
+                    + self.closed("admin", "45.1.1.1", 103, "Connection reset by")
+                    + self.closed("mike", "45.1.1.2", 104) * 5)  # not watched
+        out = self.scan()
+        self.assertIn("3 of them on watched SSH usernames", out)
+        self.assertEqual(self.counts("45.1.1.1"), (3, 0))
+        self.assertIsNone(self.counts("45.1.1.2"))
+        self.assertEqual(self.listed(), ["45.1.1.1"])
+
+    def test_watched_user_not_double_counted(self):
+        self.run_cli("users", "add", "root")
+        # Password auth on: one connection logs both lines; count it once.
+        self.append(self.auth,
+                    "Dec  9 10:00:00 web sshd[200]: Failed password for root from 45.1.1.1 port 4242 ssh2\n"
+                    + self.closed("root", "45.1.1.1", 200)
+                    + self.closed("root", "45.1.1.1", 201))
+        self.scan()
+        self.assertEqual(self.counts("45.1.1.1"), (2, 0))
+
+    def test_no_watch_list_changes_nothing(self):
+        self.append(self.auth, self.closed("root", "45.1.1.1", 101) * 3)
+        self.scan()
+        self.assertIsNone(self.counts("45.1.1.1"))
+
+    def test_users_command(self):
+        rc, out = self.run_cli("users", "list")
+        self.assertIn("No SSH usernames are watched", out)
+        rc, out = self.run_cli("users", "add", "root", "admin", "root")
+        self.assertIn("Watching SSH username root.", out)
+        self.assertIn("root is already watched.", out)
+        rc, out = self.run_cli("users", "add", "bad name")
+        self.assertEqual(rc, 1)
+        rc, out = self.run_cli("users", "list")
+        self.assertEqual(out.split(), ["root", "admin"])
+        rc, out = self.run_cli("users", "remove", "admin", "nobody")
+        self.assertEqual(rc, 1)
+        self.assertIn("Stopped watching admin.", out)
+        self.assertIn("nobody is not on the watch list.", out)
+        with open(os.path.join(self.d, "watch-users.txt")) as f:
+            self.assertEqual(f.read(), "root\n")
+
+    def test_watched_users_from_journald(self):
+        self.write_config(ssh_source="journald")
+        self.run_cli("users", "add", "root")
+        bindir = os.path.join(self.d, "bin")
+        os.mkdir(bindir)
+        fake = os.path.join(bindir, "journalctl")
+        lines = [
+            ("c1", "300", "Failed password for root from 45.7.7.7 port 22 ssh2"),
+            ("c2", "300", "Connection closed by authenticating user root 45.7.7.7 port 22 [preauth]"),
+            ("c3", "301", "Connection closed by authenticating user root 45.7.7.7 port 23 [preauth]"),
+        ]
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\n")
+            for c, pid, msg in lines:
+                f.write(f"echo '{{\"__CURSOR\":\"{c}\",\"_PID\":\"{pid}\",\"MESSAGE\":\"{msg}\"}}'\n")
+        os.chmod(fake, 0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = bindir + os.pathsep + old_path
+        try:
+            self.scan()
+        finally:
+            os.environ["PATH"] = old_path
+        self.assertEqual(self.counts("45.7.7.7"), (2, 0))
 
     def test_show_and_stats(self):
         self.append(self.auth, self.ssh_fail("45.1.1.1", 3))

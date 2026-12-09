@@ -1,2 +1,3 @@
 /etc/ip-blocklist/config.ini
 /etc/ip-blocklist/allowlist.txt
+/etc/ip-blocklist/watch-users.txt

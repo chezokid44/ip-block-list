@@ -17,6 +17,8 @@ Usage:
   ipblocklist.py [-c CONFIG] stats       show totals
   ipblocklist.py [-c CONFIG] allow list|add IP [-m NOTE]|remove IP
                                          show or edit the allowlist
+  ipblocklist.py [-c CONFIG] users list|add NAME|remove NAME
+                                         show or edit the watched SSH usernames
   ipblocklist.py [-c CONFIG] export [-o FILE] [--no-header]
                                          write listed IPs to blocklist.txt
   ipblocklist.py [-c CONFIG] publish [--no-scan] [-v]
@@ -63,6 +65,9 @@ DEFAULTS = {
         "source": "auto",
         "log_files": "/var/log/auth.log",
         "journal_identifiers": "sshd sshd-session",
+        # Usernames to watch: an attempt on one of these counts as a failure
+        # even when sshd logs no "Failed ..." line for it (key-only servers).
+        "watch_users_file": "/etc/ip-blocklist/watch-users.txt",
     },
     "http": {
         "enabled": "yes",
@@ -93,7 +98,13 @@ DEFAULTS = {
 
 # ---------------------------------------------------------------- parsing
 
-SSHD_TAG = re.compile(r"\bsshd(?:-session)?\[\d+\]: ")
+SSHD_TAG = re.compile(r"\bsshd(?:-session)?\[(\d+)\]: ")
+# How a connection that tried an existing user ends when no password or key
+# was accepted. Counted only for watched usernames, and only when nothing
+# else from the same sshd process was counted already.
+SSH_SESSION_END = re.compile(
+    r"^(?:Connection closed by|Disconnected from|Connection reset by) "
+    r"authenticating user (\S+) (\S+) port \d+")
 REPEATED = re.compile(r"^message repeated (\d+) times: \[ ?(.*?) ?\]$")
 SSH_FAILURES = [
     # One line per failed attempt for an existing user.
@@ -136,6 +147,26 @@ def parse_ssh_message(message):
             ip = normalize_ip(m.group(1))
             return (ip, count) if ip else None
     return None
+
+
+def split_auth_log_line(line):
+    """(message, pid) for an sshd line of auth.log, or None."""
+    m = SSHD_TAG.search(line)
+    if not m:
+        return None
+    return line[m.end():], m.group(1)
+
+
+def parse_watched_attempt(message, watch_users):
+    """(ip, username) when a connection for a watched username ended without
+    logging in, else None."""
+    if not watch_users:
+        return None
+    m = SSH_SESSION_END.match(message.strip())
+    if not m or m.group(1) not in watch_users:
+        return None
+    ip = normalize_ip(m.group(2))
+    return (ip, m.group(1)) if ip else None
 
 
 def parse_auth_log_line(line):
@@ -235,6 +266,41 @@ def allowlist_remove(path, text):
     if removed:
         _write_atomic(path, "".join(keep))
     return removed
+
+
+USERNAME = re.compile(r"^[^\s#:]{1,64}$")
+
+
+def read_watch_users(path):
+    """Usernames from the watch list file: one per line, '#' comments."""
+    users = []
+    for line in _read_lines_of(path) if path else []:
+        name = line.split("#", 1)[0].strip()
+        if name and name not in users:
+            users.append(name)
+    return users
+
+
+def watch_users_add(path, name):
+    name = name.strip()
+    if not USERNAME.match(name):
+        raise ValueError(f"not a valid username: {name!r}")
+    if name in read_watch_users(path):
+        return False
+    lines = _read_lines_of(path)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines.append(name + "\n")
+    _write_atomic(path, "".join(lines))
+    return True
+
+
+def watch_users_remove(path, name):
+    lines = _read_lines_of(path)
+    keep = [l for l in lines if l.split("#", 1)[0].strip() != name.strip()]
+    if len(keep) != len(lines):
+        _write_atomic(path, "".join(keep))
+    return len(lines) - len(keep)
 
 
 def _read_lines_of(path):
@@ -381,7 +447,7 @@ def read_journal(conn, identifiers, on_message):
         "SELECT cursor FROM journal_state WHERE name = 'ssh'"
     ).fetchone()
     cmd = ["journalctl", "--no-pager", "-q", "-o", "json",
-           "--output-fields=MESSAGE"]
+           "--output-fields=MESSAGE,_PID"]
     cmd += [f"SYSLOG_IDENTIFIER={i}" for i in identifiers]
     if row:
         cmd.append(f"--after-cursor={row[0]}")
@@ -398,7 +464,7 @@ def read_journal(conn, identifiers, on_message):
                 if isinstance(msg, list):  # journald sends non-UTF-8 as bytes
                     msg = bytes(msg).decode("utf-8", "replace")
                 if isinstance(msg, str):
-                    on_message(msg)
+                    on_message(msg, entry.get("_PID"))
                     n += 1
                 cursor = entry.get("__CURSOR") or cursor
         if proc.wait() != 0:
@@ -422,10 +488,32 @@ class Scanner:
         self.counts = defaultdict(lambda: [0, 0])  # ip -> [ssh, http]
         self.skipped = 0
         self.errors = 0
+        self.watch_users = set(read_watch_users(cfg.get("ssh", "watch_users_file")))
+        self.watch_hits = 0
+        self.counted_pids = set()  # sshd processes already counted this run
 
     def log(self, msg):
         if self.verbose:
             print(msg)
+
+    def ssh_message(self, message, pid):
+        result = parse_ssh_message(message)
+        if result:
+            self.add(result, 0)
+            if pid:
+                self.counted_pids.add(pid)
+            return
+        watched = parse_watched_attempt(message, self.watch_users)
+        if watched and not (pid and pid in self.counted_pids):
+            self.add((watched[0], 1), 0)
+            self.watch_hits += 1
+            if pid:
+                self.counted_pids.add(pid)
+
+    def ssh_line(self, line):
+        parts = split_auth_log_line(line)
+        if parts:
+            self.ssh_message(*parts)
 
     def add(self, result, kind):
         if not result:
@@ -458,7 +546,7 @@ class Scanner:
             source = self.cfg.get("ssh", "source")
             if source == "auto":
                 source = "file" if files else "journald"
-            on_line = lambda l: self.add(parse_auth_log_line(l), 0)
+            on_line = self.ssh_line
             if source == "file":
                 for path in files:
                     n = self._read(conn, path, on_line, file_states, "ssh ")
@@ -467,7 +555,7 @@ class Scanner:
                 ids = self.cfg.get("ssh", "journal_identifiers").split()
                 try:
                     n, journal_cursor = read_journal(
-                        conn, ids, lambda m: self.add(parse_ssh_message(m), 0))
+                        conn, ids, self.ssh_message)
                 except (OSError, RuntimeError) as e:
                     warn(f"cannot read the journal: {e}")
                     self.errors += 1
@@ -502,7 +590,8 @@ class Scanner:
         failures = sum(sum(c) for c in self.counts.values())
         print(f"Read {total_lines} new lines. Counted {failures} failures from "
               f"{len(self.counts)} IPs (skipped {self.skipped} allowlisted or private). "
-              f"Newly listed: {listed_after - listed_before}. Total listed: {listed_after}."
+              + (f"{self.watch_hits} of them on watched SSH usernames. " if self.watch_hits else "")
+              + f"Newly listed: {listed_after - listed_before}. Total listed: {listed_after}."
               + (f" Removed {removed} allowlisted IPs from the database." if removed else ""))
         return listed_after - listed_before
 
@@ -793,6 +882,13 @@ def main(argv=None):
     q.add_argument("-m", "--note", default="", help="comment saved next to the entry")
     q = allow.add_parser("remove", help="remove an IP or CIDR range")
     q.add_argument("entry")
+    p = sub.add_parser("users", help="show or edit the watched SSH usernames")
+    users = p.add_subparsers(dest="action", required=True)
+    users.add_parser("list", help="show the watched usernames")
+    q = users.add_parser("add", help="watch a username, e.g. root or admin")
+    q.add_argument("names", nargs="+")
+    q = users.add_parser("remove", help="stop watching a username")
+    q.add_argument("names", nargs="+")
     p = sub.add_parser("show", help="show counters for one IP")
     p.add_argument("ip")
     sub.add_parser("stats", help="show totals")
@@ -805,6 +901,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
+    if args.cmd == "users":
+        return users_command(args, cfg.get("ssh", "watch_users_file"))
     if args.cmd == "allow":
         # The allowlist is root's file: edit it before giving up root.
         rc = allow_command(args, cfg.get("general", "allowlist"))
@@ -851,6 +949,38 @@ def allow_command(args, path):
     except PermissionError:
         print(f"error: cannot write {path}. Run the command with sudo.", file=sys.stderr)
         return 1
+
+
+def users_command(args, path):
+    if args.action == "list":
+        names = read_watch_users(path)
+        if not names:
+            print(f"No SSH usernames are watched ({path}).")
+        for n in names:
+            print(n)
+        return 0
+    rc = 0
+    try:
+        for name in args.names:
+            if args.action == "add":
+                if watch_users_add(path, name):
+                    print(f"Watching SSH username {name}.")
+                else:
+                    print(f"{name} is already watched.")
+            elif watch_users_remove(path, name):
+                print(f"Stopped watching {name}.")
+            else:
+                print(f"{name} is not on the watch list.")
+                rc = 1
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except PermissionError:
+        print(f"error: cannot write {path}. Run the command with sudo.", file=sys.stderr)
+        return 1
+    if args.action == "add" and rc == 0:
+        print("Attempts on these names count from the next scan onwards.")
+    return rc
 
 
 def print_all_ips(conn):

@@ -4,6 +4,7 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.2.0 | Watched SSH usernames | latest `main` when released |
 | v1.1.0 | List all IPs seen; manage the allowlist from the command line | latest `main` when released |
 | v1.0.1 | Fix: database error when run without sudo | latest `main` when released |
 | v1.0.0 | First full version: .deb installer and update command | latest `main` when released |
@@ -11,6 +12,15 @@ Each step of the build is a release. The tag must point at the commit listed.
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.2.0: Watched SSH usernames
+
+- New watch list of SSH usernames (for example `root` or `admin`). An attempt to log in as one of them counts as a failure toward the threshold of 3, even when sshd logs no "Failed ..." line for it. This catches bots on key-only servers, which otherwise leave only `Connection closed by authenticating user root ... [preauth]`.
+- Manage the list with `sudo ip-blocklist users add NAME...`, `users remove NAME...` and `users list`.
+- Each connection counts once: a watched attempt isn't counted again if the same sshd process already logged a failure.
+- The list starts empty, in `/etc/ip-blocklist/watch-users.txt`.
+
+Update with `sudo ip-blocklist-update`.
 
 ## v1.1.0: List all IPs seen; manage the allowlist from the command line
 

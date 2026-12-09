@@ -1,0 +1,12 @@
+# Watched SSH usernames: copy to /etc/ip-blocklist/watch-users.txt, or manage
+# with: sudo ip-blocklist users add NAME / users remove NAME / users list
+#
+# An attempt to log in as one of these names counts as a failure, even when
+# sshd logs no "Failed ..." line for it (for example on a key-only server,
+# where bots trying "root" leave only "Connection closed by authenticating
+# user root ... [preauth]"). Don't add a name you log in with yourself unless
+# your own IPs are on the allowlist.
+#
+# root
+# admin
+# ubuntu

@@ -26,6 +26,7 @@ sed 's#^ssh_key =.*#ssh_key = /etc/ip-blocklist/deploy_key#' \
     "$TOP/config.example.ini" > "$ROOT/etc/ip-blocklist/config.ini"
 grep -q '^ssh_key = /etc/ip-blocklist/deploy_key$' "$ROOT/etc/ip-blocklist/config.ini"
 install -m 0644 "$TOP/allowlist.example.txt" "$ROOT/etc/ip-blocklist/allowlist.txt"
+install -m 0644 "$TOP/watch-users.example.txt" "$ROOT/etc/ip-blocklist/watch-users.txt"
 chmod 0644 "$ROOT/etc/ip-blocklist/config.ini"
 
 DOC=$ROOT/usr/share/doc/ip-blocklist

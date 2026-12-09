@@ -193,6 +193,9 @@ ip-blocklist publish            # scan, export, commit and push
 ip-blocklist allow list         # show the allowlist
 ip-blocklist allow add 203.0.113.7 -m "my laptop"   # IP or CIDR, optional note
 ip-blocklist allow remove 203.0.113.7
+ip-blocklist users list         # show watched SSH usernames
+ip-blocklist users add root admin
+ip-blocklist users remove admin
 ```
 
 Add `-c /path/to/config.ini` to use a config file other than `/etc/ip-blocklist/config.ini`.
@@ -235,9 +238,31 @@ The entries are kept in `/etc/ip-blocklist/allowlist.txt`. You can also edit
 that file by hand: put one IP or CIDR range per line, and use `#` for comments
 (see [`allowlist.example.txt`](allowlist.example.txt)).
 
+### Watched SSH usernames
+
+You can give a list of usernames, such as `root` or `admin`, whose login
+attempts always count as failures:
+
+```sh
+sudo ip-blocklist users add root admin
+sudo ip-blocklist users list
+sudo ip-blocklist users remove admin
+```
+
+This matters on servers that only allow key logins. A bot that tries `root`
+there doesn't leave a "Failed password" line, only `Connection closed by
+authenticating user root ... [preauth]`, so it would otherwise never be
+counted. Each connection counts once, even if sshd logs several lines for it.
+Like every other failure, an attempt counts toward the threshold of 3. Don't
+watch a name you log in with yourself unless your own IPs are on the
+allowlist.
+
+The names are kept in `/etc/ip-blocklist/watch-users.txt`.
+
 ### How failures are counted
 
 - **SSH:** each `Failed password` (or `Failed publickey`, etc.) line for a real user counts as one failure. An `Invalid user` line counts once for a user that doesn't exist. The `Failed ... for invalid user` lines that follow it are not counted, so a single attempt is never counted twice.
+- **Watched usernames:** a connection that tried a watched name and didn't log in counts once, if it wasn't already counted above.
 - **HTTP:** each request that gets a 404 response counts as one failure.
 
 ### Tests
@@ -263,6 +288,7 @@ blocklist/blocklist.txt   the published list (updated daily by the bot)
 ipblocklist.py            the scanner (single file, standard library only)
 config.example.ini        example configuration
 allowlist.example.txt     example allowlist
+watch-users.example.txt   example watched SSH usernames
 systemd/                  service and timer units, plus manual setup steps
 packaging/                .deb build script, maintainer scripts, setup and update commands
 tests/                    unit tests
