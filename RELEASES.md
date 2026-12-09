@@ -4,12 +4,23 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.1.0 | List all IPs seen; manage the allowlist from the command line | latest `main` when released |
 | v1.0.1 | Fix: database error when run without sudo | latest `main` when released |
 | v1.0.0 | First full version: .deb installer and update command | latest `main` when released |
 | v0.4.0 | Step 4: run as a service (survives reboot) | latest `main` when released |
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.1.0: List all IPs seen; manage the allowlist from the command line
+
+- `ip-blocklist list --all` shows every IP seen, not just listed ones. For each IP it gives the SSH and HTTP failure counts, the total, whether it is listed and when, and when it was last seen.
+- `sudo ip-blocklist allow add IP-or-CIDR [-m "note"]` adds an entry to the allowlist. If the address is already listed, it is removed from the database straight away and drops off the public list at the next upload.
+- `sudo ip-blocklist allow remove IP-or-CIDR` removes an entry.
+- `ip-blocklist allow list` shows the entries.
+- Invalid addresses are rejected, and an address already covered by a range is reported rather than added twice. Comments and hand edits in the allowlist file are kept.
+
+Update with `sudo ip-blocklist-update`.
 
 ## v1.0.1: Fix: database error when run without sudo
 

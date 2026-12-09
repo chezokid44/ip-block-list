@@ -185,10 +185,14 @@ stay usable by the timers.
 ```sh
 ip-blocklist scan [-v]          # read new log lines, update the database
 ip-blocklist list               # print listed IPs
+ip-blocklist list --all         # every IP seen: counts, listed or not, last seen
 ip-blocklist show 1.2.3.4       # failure counts for one IP
 ip-blocklist stats              # totals
 ip-blocklist export [-o FILE]   # write the blocklist text file
 ip-blocklist publish            # scan, export, commit and push
+ip-blocklist allow list         # show the allowlist
+ip-blocklist allow add 203.0.113.7 -m "my laptop"   # IP or CIDR, optional note
+ip-blocklist allow remove 203.0.113.7
 ```
 
 Add `-c /path/to/config.ini` to use a config file other than `/etc/ip-blocklist/config.ini`.
@@ -212,12 +216,24 @@ most likely to change are:
 
 ### Allowlist
 
-Put your own addresses in `/etc/ip-blocklist/allowlist.txt`, for example a
-test machine or your office network. List one IP or CIDR range per line, and
-use `#` for comments (see
-[`allowlist.example.txt`](allowlist.example.txt)). Allowlisted addresses are
-never counted or listed. An address that is already listed is removed on the
-next scan, and dropped from the next export.
+Use the allowlist for your own addresses, for example a test machine or your
+office network:
+
+```sh
+sudo ip-blocklist allow add 203.0.113.7 -m "test laptop"
+sudo ip-blocklist allow add 198.51.100.0/24 -m "office"
+sudo ip-blocklist allow list
+sudo ip-blocklist allow remove 203.0.113.7
+```
+
+Allowlisted addresses are never counted or listed. Adding an address that is
+already listed removes it from the database straight away, and the next daily
+upload drops it from the public list. Removing an entry doesn't bring back
+counts that were deleted. The address starts again from zero.
+
+The entries are kept in `/etc/ip-blocklist/allowlist.txt`. You can also edit
+that file by hand: put one IP or CIDR range per line, and use `#` for comments
+(see [`allowlist.example.txt`](allowlist.example.txt)).
 
 ### How failures are counted
 

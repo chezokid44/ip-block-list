@@ -10,9 +10,13 @@ Python 3 standard library only.
 
 Usage:
   ipblocklist.py [-c CONFIG] scan [-v]   read new log lines and update the DB
-  ipblocklist.py [-c CONFIG] list        print listed IPs, one per line
+  ipblocklist.py [-c CONFIG] list [--all]
+                                         print listed IPs, one per line, or
+                                         every IP seen with its counts
   ipblocklist.py [-c CONFIG] show IP     show the counters for one IP
   ipblocklist.py [-c CONFIG] stats       show totals
+  ipblocklist.py [-c CONFIG] allow list|add IP [-m NOTE]|remove IP
+                                         show or edit the allowlist
   ipblocklist.py [-c CONFIG] export [-o FILE] [--no-header]
                                          write listed IPs to blocklist.txt
   ipblocklist.py [-c CONFIG] publish [--no-scan] [-v]
@@ -178,6 +182,89 @@ class Allowlist:
 
     def __contains__(self, ip):
         return any(ip.version == n.version and ip in n for n in self.networks)
+
+
+def parse_allow_entry(text):
+    """An IP or CIDR as an ip_network, IPv4-mapped IPv6 turned into IPv4."""
+    ip = normalize_ip(text)
+    if ip is not None:
+        return ipaddress.ip_network(ip)
+    try:
+        return ipaddress.ip_network(text.strip(), strict=False)
+    except ValueError:
+        raise ValueError(f"not an IP address or CIDR range: {text!r}")
+
+
+def format_allow_entry(net):
+    return str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+
+
+def _entry_of(line):
+    entry = line.split("#", 1)[0].strip()
+    if not entry:
+        return None
+    try:
+        return parse_allow_entry(entry)
+    except ValueError:
+        return None
+
+
+def allowlist_add(path, text, note=""):
+    """Add an IP/CIDR to the allowlist file. Returns (added, covering) where
+    covering is the existing entry that already allows it, if any."""
+    net = parse_allow_entry(text)
+    for existing in Allowlist(path).networks:
+        if existing.version == net.version and net.subnet_of(existing):
+            return False, existing
+    lines = _read_lines_of(path)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    note = " ".join(note.split())  # one line, no surprises
+    lines.append(format_allow_entry(net) + (f"  # {note}" if note else "") + "\n")
+    _write_atomic(path, "".join(lines))
+    return True, None
+
+
+def allowlist_remove(path, text):
+    """Remove an exact IP/CIDR entry (and its comment) from the allowlist.
+    Returns how many lines were removed."""
+    net = parse_allow_entry(text)
+    lines = _read_lines_of(path)
+    keep = [l for l in lines if _entry_of(l) != net]
+    removed = len(lines) - len(keep)
+    if removed:
+        _write_atomic(path, "".join(keep))
+    return removed
+
+
+def _read_lines_of(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readlines()
+    except FileNotFoundError:
+        return []
+
+
+def _write_atomic(path, text):
+    """Replace path with text, keeping its owner and permissions."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        st = None
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".allowlist-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, st.st_mode & 0o7777 if st else 0o644)
+        if st and os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 # --------------------------------------------------------------- database
@@ -695,7 +782,17 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("scan", help="read new log lines and update the database")
     p.add_argument("-v", "--verbose", action="store_true")
-    sub.add_parser("list", help="print listed IPs, one per line")
+    p = sub.add_parser("list", help="print listed IPs, one per line")
+    p.add_argument("-a", "--all", action="store_true",
+                   help="every IP seen, with failure counts and whether it is listed")
+    p = sub.add_parser("allow", help="show or edit the allowlist")
+    allow = p.add_subparsers(dest="action", required=True)
+    allow.add_parser("list", help="show the allowlist entries")
+    q = allow.add_parser("add", help="add an IP or CIDR range")
+    q.add_argument("entry")
+    q.add_argument("-m", "--note", default="", help="comment saved next to the entry")
+    q = allow.add_parser("remove", help="remove an IP or CIDR range")
+    q.add_argument("entry")
     p = sub.add_parser("show", help="show counters for one IP")
     p.add_argument("ip")
     sub.add_parser("stats", help="show totals")
@@ -707,14 +804,65 @@ def main(argv=None):
     p.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
-    drop_to_service_user()
     cfg = load_config(args.config)
+    if args.cmd == "allow":
+        # The allowlist is root's file: edit it before giving up root.
+        rc = allow_command(args, cfg.get("general", "allowlist"))
+        if rc is not None:
+            return rc
+    drop_to_service_user()
     db_path = cfg.get("general", "database")
     conn = open_db(db_path)
     try:
         return run_command(args, cfg, db_path, conn)
     finally:
         conn.close()
+
+
+def allow_command(args, path):
+    """Handle `allow`. Returns an exit code, or None when the database still
+    needs updating (after an add)."""
+    if args.action == "list":
+        lines = [l.rstrip("\n") for l in _read_lines_of(path)]
+        entries = [l for l in lines if _entry_of(l) is not None]
+        if not entries:
+            print(f"The allowlist ({path}) is empty.")
+        for l in entries:
+            print(l.strip())
+        return 0
+    try:
+        if args.action == "add":
+            added, covering = allowlist_add(path, args.entry, args.note)
+            if not added:
+                print(f"{args.entry} is already allowed by {format_allow_entry(covering)}.")
+                return 0
+            print(f"Added {format_allow_entry(parse_allow_entry(args.entry))} to {path}.")
+            return None
+        if allowlist_remove(path, args.entry):
+            print(f"Removed {format_allow_entry(parse_allow_entry(args.entry))} from {path}.")
+        else:
+            print(f"{args.entry} is not in the allowlist (only exact entries can "
+                  "be removed; see: ip-blocklist allow list).")
+            return 1
+        return 0
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except PermissionError:
+        print(f"error: cannot write {path}. Run the command with sudo.", file=sys.stderr)
+        return 1
+
+
+def print_all_ips(conn):
+    rows = conn.execute(
+        "SELECT ip, ssh_failures, http_failures, listed_at, last_seen FROM ips").fetchall()
+    rows.sort(key=lambda r: ip_sort_key(r[0]))
+    width = max([len(r[0]) for r in rows] + [2])
+    print(f"{'IP':<{width}}  {'SSH':>5}  {'HTTP':>5}  {'TOTAL':>5}  {'LISTED':<10}  LAST SEEN")
+    for ip, ssh, http, listed_at, last_seen in rows:
+        listed = listed_at[:10] if listed_at else "no"
+        print(f"{ip:<{width}}  {ssh:>5}  {http:>5}  {ssh + http:>5}  {listed:<10}  {last_seen}")
+    print(f"{len(rows)} IPs seen, {sum(1 for r in rows if r[3])} listed.")
 
 
 def run_command(args, cfg, db_path, conn):
@@ -737,9 +885,17 @@ def run_command(args, cfg, db_path, conn):
                 except GitError as e:
                     print(f"error: {e}", file=sys.stderr)
                     return 1
+    elif args.cmd == "list" and args.all:
+        print_all_ips(conn)
     elif args.cmd == "list":
         for ip in listed_ips(conn, Allowlist(cfg.get("general", "allowlist"))):
             print(ip)
+    elif args.cmd == "allow":  # an add: drop it from the database too
+        removed = remove_allowlisted(conn, Allowlist(cfg.get("general", "allowlist")))
+        conn.commit()
+        if removed:
+            print(f"Removed {removed} IP(s) from the database; the next "
+                  "upload drops them from the public list.")
     elif args.cmd == "export":
         path = args.output or cfg.get("export", "output")
         header = cfg.getboolean("export", "header") and not args.no_header

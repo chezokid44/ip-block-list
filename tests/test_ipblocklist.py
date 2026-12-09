@@ -362,6 +362,62 @@ class ScanTests(unittest.TestCase):
             ib.drop_to_service_user()
         setuid.assert_not_called()
 
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ib.main(["-c", self.conf, *args])
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_list_all(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.10", 3) + self.ssh_fail("45.1.1.9"))
+        self.append(self.access, self.http_404("45.1.1.9") + self.http_404("2a01:4f8::1"))
+        self.scan()
+        rc, out = self.run_cli("list", "--all")
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("IP"))
+        self.assertEqual([l.split()[0] for l in lines[1:4]], ["45.1.1.9", "45.1.1.10", "2a01:4f8::1"])
+        self.assertEqual(lines[1].split()[1:5], ["1", "1", "2", "no"])
+        self.assertEqual(lines[2].split()[1:4], ["3", "0", "3"])
+        self.assertNotEqual(lines[2].split()[4], "no")
+        self.assertIn("3 IPs seen, 1 listed.", out)
+
+    def test_allow_add_remove_list(self):
+        with open(self.allow, "w") as f:
+            f.write("# my notes\n10.0.0.0/8  # lan")  # no trailing newline
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3) + self.ssh_fail("45.1.1.2", 3))
+        self.scan()
+        rc, out = self.run_cli("allow", "add", "::ffff:45.1.1.1", "-m", "test\nbox")
+        self.assertEqual(rc, 0)
+        self.assertIn("Added 45.1.1.1", out)
+        self.assertIn("Removed 1 IP(s) from the database", out)
+        self.assertEqual(self.listed(), ["45.1.1.2"])
+        with open(self.allow) as f:
+            self.assertEqual(f.read(), "# my notes\n10.0.0.0/8  # lan\n45.1.1.1  # test box\n")
+        rc, out = self.run_cli("allow", "add", "10.9.9.9")
+        self.assertIn("already allowed by 10.0.0.0/8", out)
+        rc, out = self.run_cli("allow", "add", "2a01:4f8::/32")
+        self.assertIn("Added 2a01:4f8::/32", out)
+        rc, out = self.run_cli("allow", "add", "nope")
+        self.assertEqual(rc, 1)
+        self.assertIn("not an IP address", out)
+        rc, out = self.run_cli("allow", "list")
+        self.assertEqual(out.splitlines(), ["10.0.0.0/8  # lan", "45.1.1.1  # test box", "2a01:4f8::/32"])
+        rc, out = self.run_cli("allow", "remove", "45.1.1.1")
+        self.assertEqual(rc, 0)
+        rc, out = self.run_cli("allow", "remove", "45.1.1.1")
+        self.assertEqual(rc, 1)
+        with open(self.allow) as f:
+            self.assertEqual(f.read(), "# my notes\n10.0.0.0/8  # lan\n2a01:4f8::/32\n")
+
+    def test_allow_creates_missing_file(self):
+        self.assertFalse(os.path.exists(self.allow))
+        rc, out = self.run_cli("allow", "list")
+        self.assertIn("is empty", out)
+        self.run_cli("allow", "add", "45.1.1.1")
+        with open(self.allow) as f:
+            self.assertEqual(f.read(), "45.1.1.1\n")
+        self.assertEqual(stat.S_IMODE(os.stat(self.allow).st_mode), 0o644)
+
     def test_show_and_stats(self):
         self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
         self.scan()
