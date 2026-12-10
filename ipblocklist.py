@@ -82,6 +82,8 @@ DEFAULTS = {
         # '#' comment lines at the top: title, count, last change time.
         "header": "yes",
         "title": "IP blocklist: IPs with 3 or more failed logins or 404 errors",
+        # Add "# reason" after each IP, e.g. "1.2.3.4 # SSH failed login".
+        "reasons": "yes",
     },
     "git": {
         # The repo is the git clone that contains [export] output.
@@ -178,7 +180,7 @@ def parse_auth_log_line(line):
 
 def parse_http_line(line, statuses, ignore_paths=()):
     """Parse a combined/common/vhost_combined access log line.
-    Returns (ip, 1) when the status is one of statuses, else None."""
+    Returns (ip, 1, status) when the status is one of statuses, else None."""
     m = HTTP_LINE.match(line)
     if not m or int(m.group(3)) not in statuses:
         return None
@@ -188,7 +190,7 @@ def parse_http_line(line, statuses, ignore_paths=()):
         if any(fnmatch.fnmatchcase(path, p) for p in ignore_paths):
             return None
     ip = normalize_ip(m.group(1))
-    return (ip, 1) if ip else None
+    return (ip, 1, int(m.group(3))) if ip else None
 
 
 # -------------------------------------------------------------- allowlist
@@ -342,7 +344,11 @@ CREATE TABLE IF NOT EXISTS ips (
     http_failures INTEGER NOT NULL DEFAULT 0,
     first_seen    TEXT NOT NULL,
     last_seen     TEXT NOT NULL,
-    listed_at     TEXT                        -- set once, never cleared
+    listed_at     TEXT,                       -- set once, never cleared
+    watch_failures INTEGER NOT NULL DEFAULT 0, -- part of ssh_failures
+    watch_users   TEXT NOT NULL DEFAULT '',   -- watched names tried, "admin root"
+    http_statuses TEXT NOT NULL DEFAULT '',   -- per status, "401:1 404:3"
+    reason        TEXT NOT NULL DEFAULT ''    -- why it is counted/listed
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ips_listed ON ips(listed_at);
 CREATE TABLE IF NOT EXISTS file_state (
@@ -356,18 +362,89 @@ CREATE TABLE IF NOT EXISTS journal_state (
 );
 """
 
-UPSERT = """
-INSERT INTO ips (ip, ssh_failures, http_failures, first_seen, last_seen, listed_at)
-VALUES (:ip, :ssh, :http, :now, :now, CASE WHEN :ssh + :http >= :th THEN :now END)
-ON CONFLICT(ip) DO UPDATE SET
-    ssh_failures  = ssh_failures + excluded.ssh_failures,
-    http_failures = http_failures + excluded.http_failures,
-    last_seen     = excluded.last_seen,
-    listed_at     = COALESCE(listed_at, CASE
-        WHEN ssh_failures + http_failures
-             + excluded.ssh_failures + excluded.http_failures >= :th
-        THEN excluded.last_seen END)
-"""
+# Columns added after 1.0: (name, definition) for upgrading old databases.
+NEW_COLUMNS = [
+    ("watch_failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("watch_users", "TEXT NOT NULL DEFAULT ''"),
+    ("http_statuses", "TEXT NOT NULL DEFAULT ''"),
+    ("reason", "TEXT NOT NULL DEFAULT ''"),
+]
+
+
+def _upgrade_schema(conn):
+    have = {row[1] for row in conn.execute("PRAGMA table_info(ips)")}
+    missing = [(n, d) for n, d in NEW_COLUMNS if n not in have]
+    if not missing:
+        return
+    with conn:
+        for name, definition in missing:
+            conn.execute(f"ALTER TABLE ips ADD COLUMN {name} {definition}")
+        # Rows from before reasons were kept: describe them from their counts.
+        # (Before 1.3 only 404s were counted for HTTP unless configured.)
+        rows = conn.execute(
+            "SELECT ip, ssh_failures, http_failures FROM ips").fetchall()
+        conn.executemany("UPDATE ips SET http_statuses = ?, reason = ? WHERE ip = ?", (
+            (f"404:{http}" if http else "",
+             make_reason(ssh, 0, (), {404: http} if http else {}), ip)
+            for ip, ssh, http in rows))
+
+
+def parse_statuses(text):
+    out = {}
+    for part in text.split():
+        status, _, n = part.partition(":")
+        if status.isdigit() and n.isdigit():
+            out[int(status)] = out.get(int(status), 0) + int(n)
+    return out
+
+
+def format_statuses(statuses):
+    return " ".join(f"{s}:{n}" for s, n in sorted(statuses.items()) if n)
+
+
+def make_reason(ssh, watch, watch_users, statuses):
+    """Short, stable description of why an IP is counted, for example
+    "SSH failed login, SSH watched user (root), HTTP 404". Counts are left
+    out so the published list only changes when a new kind of failure
+    shows up."""
+    parts = []
+    if ssh - watch > 0:
+        parts.append("SSH failed login")
+    if watch > 0:
+        names = sorted(set(watch_users))
+        parts.append("SSH watched user" + (f" ({', '.join(names)})" if names else ""))
+    for status in sorted(st for st, n in statuses.items() if n):
+        parts.append(f"HTTP {status}")
+    return ", ".join(parts)
+
+
+def save_counts(conn, counts, now, threshold):
+    """Add this run's counts to the database, one row per IP."""
+    for ip, c in counts.items():
+        row = conn.execute(
+            "SELECT ssh_failures, http_failures, watch_failures, watch_users, "
+            "http_statuses, listed_at, first_seen FROM ips WHERE ip = ?", (ip,)).fetchone()
+        if row:
+            ssh, http, watch, users, statuses, listed_at, first_seen = row
+            users, statuses = users.split(), parse_statuses(statuses)
+        else:
+            ssh = http = watch = 0
+            users, statuses, listed_at, first_seen = [], {}, None, now
+        ssh += c["ssh"]
+        http += c["http"]
+        watch += c["watch"]
+        users = sorted(set(users) | c["users"])
+        for status, n in c["statuses"].items():
+            statuses[status] = statuses.get(status, 0) + n
+        if listed_at is None and ssh + http >= threshold:
+            listed_at = now
+        conn.execute(
+            "INSERT OR REPLACE INTO ips (ip, ssh_failures, http_failures, first_seen, "
+            "last_seen, listed_at, watch_failures, watch_users, http_statuses, reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ip, ssh, http, first_seen, now, listed_at, watch, " ".join(users),
+             format_statuses(statuses), make_reason(ssh, watch, users, statuses)))
+
 
 
 def open_db(path):
@@ -376,6 +453,7 @@ def open_db(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
         conn = sqlite3.connect(path)
         conn.executescript(SCHEMA)
+        _upgrade_schema(conn)
     except (OSError, sqlite3.Error) as e:
         hint = ""
         if os.geteuid() != 0:
@@ -485,7 +563,8 @@ class Scanner:
         self.ignore_private = cfg.getboolean("general", "ignore_private")
         self.statuses = {int(s) for s in cfg.get("http", "statuses").split()}
         self.ignore_paths = cfg.get("http", "ignore_paths").split()
-        self.counts = defaultdict(lambda: [0, 0])  # ip -> [ssh, http]
+        self.counts = defaultdict(lambda: {"ssh": 0, "http": 0, "watch": 0,
+                                           "users": set(), "statuses": {}})
         self.skipped = 0
         self.errors = 0
         self.watch_users = set(read_watch_users(cfg.get("ssh", "watch_users_file")))
@@ -505,7 +584,7 @@ class Scanner:
             return
         watched = parse_watched_attempt(message, self.watch_users)
         if watched and not (pid and pid in self.counted_pids):
-            self.add((watched[0], 1), 0)
+            self.add((watched[0], 1), 0, watched_user=watched[1])
             self.watch_hits += 1
             if pid:
                 self.counted_pids.add(pid)
@@ -515,14 +594,25 @@ class Scanner:
         if parts:
             self.ssh_message(*parts)
 
-    def add(self, result, kind):
+    def add(self, result, kind, watched_user=None):
+        """Count a failure. kind 0 = SSH, 1 = HTTP (result is then
+        (ip, count, status))."""
         if not result:
             return
-        ip, count = result
+        ip, count = result[0], result[1]
         if (self.ignore_private and not ip.is_global) or ip in self.allow:
             self.skipped += count
             return
-        self.counts[str(ip)][kind] += count
+        c = self.counts[str(ip)]
+        if kind == 0:
+            c["ssh"] += count
+            if watched_user:
+                c["watch"] += count
+                c["users"].add(watched_user)
+        else:
+            c["http"] += count
+            status = result[2]
+            c["statuses"][status] = c["statuses"].get(status, 0) + count
 
     def _read(self, conn, path, on_line, file_states, label):
         """Read one log file; a file we may not read is a warning, not a crash."""
@@ -574,9 +664,7 @@ class Scanner:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         listed_before = count_listed(conn)
         with conn:  # one transaction: counts and read positions together
-            conn.executemany(UPSERT, (
-                {"ip": ip, "ssh": c[0], "http": c[1], "now": now, "th": self.threshold}
-                for ip, c in self.counts.items()))
+            save_counts(conn, self.counts, now, self.threshold)
             conn.executemany(
                 "INSERT OR REPLACE INTO file_state (path, inode, offset) VALUES (?, ?, ?)",
                 file_states)
@@ -587,7 +675,7 @@ class Scanner:
             removed = remove_allowlisted(conn, self.allow)
         listed_after = count_listed(conn)
 
-        failures = sum(sum(c) for c in self.counts.values())
+        failures = sum(c["ssh"] + c["http"] for c in self.counts.values())
         print(f"Read {total_lines} new lines. Counted {failures} failures from "
               f"{len(self.counts)} IPs (skipped {self.skipped} allowlisted or private). "
               + (f"{self.watch_hits} of them on watched SSH usernames. " if self.watch_hits else "")
@@ -629,11 +717,14 @@ def listed_ips(conn, allow=None):
 
 # ----------------------------------------------------------------- export
 
-def export_blocklist(conn, path, allow=None, header=True, title=""):
-    """Write listed IPs to path, one per line, sorted, no duplicates.
-    The file is only rewritten when the set of IPs changes, so the header
+def export_blocklist(conn, path, allow=None, header=True, title="", reasons=True):
+    """Write listed IPs to path, one per line, sorted, no duplicates, each
+    followed by "# reason" when reasons is on.
+    The file is only rewritten when its entries change, so the header
     time (and git) only change when the list does. The write is atomic: a
     reader never sees a half-written file. Returns (changed, count)."""
+    reason_of = dict(conn.execute(
+        "SELECT ip, reason FROM ips WHERE listed_at IS NOT NULL"))
     ips = []
     seen = set()
     for text in listed_ips(conn, allow):
@@ -643,8 +734,10 @@ def export_blocklist(conn, path, allow=None, header=True, title=""):
         seen.add(str(ip))
         ips.append(str(ip))
     ips.sort(key=ip_sort_key)
+    body = [f"{ip} # {reason_of[ip]}" if reasons and reason_of.get(ip) else ip
+            for ip in ips]
 
-    if read_exported_ips(path) == ips and _has_header(path) == header:
+    if _read_body(path) == body and _has_header(path) == header:
         return False, len(ips)
 
     lines = []
@@ -654,7 +747,9 @@ def export_blocklist(conn, path, allow=None, header=True, title=""):
             lines.append(f"# {title}")
         lines.append(f"# Entries: {len(ips)}")
         lines.append(f"# Updated: {now}")
-    lines.extend(ips)
+        if reasons:
+            lines.append("# Format: IP # reason (ignore everything from '#' to the end of a line)")
+    lines.extend(body)
 
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -671,11 +766,26 @@ def export_blocklist(conn, path, allow=None, header=True, title=""):
     return True, len(ips)
 
 
+def ips_in_text(text):
+    """The IPs of a blocklist file's text: comments and blank lines dropped."""
+    return [l.split("#", 1)[0].strip() for l in text.splitlines()
+            if l.split("#", 1)[0].strip()]
+
+
 def read_exported_ips(path):
-    """The IP lines of an existing export, or None if there is none."""
+    """The IPs of an existing export, or None if there is none."""
     try:
         with open(path, encoding="ascii", errors="replace") as f:
-            return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+            return ips_in_text(f.read())
+    except FileNotFoundError:
+        return None
+
+
+def _read_body(path):
+    """The entry lines (IP and any reason) of an existing export."""
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
     except FileNotFoundError:
         return None
 
@@ -769,12 +879,12 @@ def publish(conn, cfg, log=print):
 
     # What is committed now, to describe the change in the commit message.
     shown = git("show", f"HEAD:{rel}", check=False) if has_commits or remote_exists else None
-    before = ({l.strip() for l in shown.stdout.splitlines()
-               if l.strip() and not l.startswith("#")}
+    before = (set(ips_in_text(shown.stdout))
               if shown is not None and shown.returncode == 0 else set())
     changed, count = export_blocklist(
         conn, path, Allowlist(cfg.get("general", "allowlist")),
-        cfg.getboolean("export", "header"), cfg.get("export", "title"))
+        cfg.getboolean("export", "header"), cfg.get("export", "title"),
+        cfg.getboolean("export", "reasons"))
     after = set(read_exported_ips(path) or [])
 
     git("add", "--", rel)
@@ -894,7 +1004,8 @@ def main(argv=None):
     sub.add_parser("stats", help="show totals")
     p = sub.add_parser("export", help="write listed IPs to the blocklist text file")
     p.add_argument("-o", "--output", help="file to write (default: [export] output)")
-    p.add_argument("--no-header", action="store_true", help="IPs only, no comment lines")
+    p.add_argument("--no-header", action="store_true", help="no comment lines at the top")
+    p.add_argument("--no-reasons", action="store_true", help="no '# reason' after each IP")
     p = sub.add_parser("publish", help="scan, export, commit and push to the git repo")
     p.add_argument("--no-scan", action="store_true", help="skip the scan, just export and push")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -985,13 +1096,15 @@ def users_command(args, path):
 
 def print_all_ips(conn):
     rows = conn.execute(
-        "SELECT ip, ssh_failures, http_failures, listed_at, last_seen FROM ips").fetchall()
+        "SELECT ip, ssh_failures, http_failures, listed_at, last_seen, reason FROM ips").fetchall()
     rows.sort(key=lambda r: ip_sort_key(r[0]))
     width = max([len(r[0]) for r in rows] + [2])
-    print(f"{'IP':<{width}}  {'SSH':>5}  {'HTTP':>5}  {'TOTAL':>5}  {'LISTED':<10}  LAST SEEN")
-    for ip, ssh, http, listed_at, last_seen in rows:
+    print(f"{'IP':<{width}}  {'SSH':>5}  {'HTTP':>5}  {'TOTAL':>5}  {'LISTED':<10}  "
+          f"{'LAST SEEN':<20}  REASON")
+    for ip, ssh, http, listed_at, last_seen, reason in rows:
         listed = listed_at[:10] if listed_at else "no"
-        print(f"{ip:<{width}}  {ssh:>5}  {http:>5}  {ssh + http:>5}  {listed:<10}  {last_seen}")
+        print(f"{ip:<{width}}  {ssh:>5}  {http:>5}  {ssh + http:>5}  {listed:<10}  "
+              f"{last_seen:<20}  {reason}")
     print(f"{len(rows)} IPs seen, {sum(1 for r in rows if r[3])} listed.")
 
 
@@ -1031,20 +1144,30 @@ def run_command(args, cfg, db_path, conn):
         header = cfg.getboolean("export", "header") and not args.no_header
         changed, count = export_blocklist(
             conn, path, Allowlist(cfg.get("general", "allowlist")),
-            header, cfg.get("export", "title"))
+            header, cfg.get("export", "title"),
+            cfg.getboolean("export", "reasons") and not args.no_reasons)
         print(f"{'Wrote' if changed else 'Unchanged:'} {path} ({count} IPs)")
     elif args.cmd == "show":
         ip = normalize_ip(args.ip)
         if not ip:
             raise SystemExit(f"not an IP: {args.ip}")
         row = conn.execute(
-            "SELECT ip, ssh_failures, http_failures, first_seen, last_seen, listed_at "
+            "SELECT ip, ssh_failures, http_failures, first_seen, last_seen, listed_at, "
+            "watch_failures, watch_users, http_statuses, reason "
             "FROM ips WHERE ip = ?", (str(ip),)).fetchone()
         if not row:
             print(f"{ip}: no failures recorded")
         else:
             print(f"{row[0]}: ssh={row[1]} http={row[2]} first_seen={row[3]} "
                   f"last_seen={row[4]} listed={'yes, ' + row[5] if row[5] else 'no'}")
+            detail = []
+            if row[6]:
+                detail.append(f"watched-user attempts={row[6]} ({row[7]})")
+            if row[8]:
+                detail.append(f"http by status: {row[8]}")
+            if detail:
+                print("  " + "; ".join(detail))
+            print(f"  reason: {row[9] or '-'}")
     elif args.cmd == "stats":
         total, ssh, http = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(ssh_failures),0), COALESCE(SUM(http_failures),0) FROM ips"

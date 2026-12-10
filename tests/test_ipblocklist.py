@@ -492,6 +492,28 @@ class ScanTests(unittest.TestCase):
             os.environ["PATH"] = old_path
         self.assertEqual(self.counts("45.7.7.7"), (2, 0))
 
+    def test_upgrade_old_database(self):
+        """A 1.2 database (no reason columns) is upgraded in place."""
+        conn = sqlite3.connect(self.db)
+        conn.executescript("""
+            CREATE TABLE ips (ip TEXT PRIMARY KEY, ssh_failures INTEGER NOT NULL DEFAULT 0,
+              http_failures INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL,
+              last_seen TEXT NOT NULL, listed_at TEXT) WITHOUT ROWID;
+            INSERT INTO ips VALUES ('45.1.1.1', 2, 1, 'a', 'b', 'c');
+            INSERT INTO ips VALUES ('45.1.1.2', 0, 1, 'a', 'b', NULL);
+        """)
+        conn.commit()
+        conn.close()
+        self.append(self.auth, self.ssh_fail("45.1.1.2", 2))
+        self.scan()
+        rc, out = self.run_cli("list", "--all")
+        lines = out.splitlines()
+        self.assertTrue(lines[1].startswith("45.1.1.1"))
+        self.assertTrue(lines[1].endswith("SSH failed login, HTTP 404"))
+        self.assertTrue(lines[2].endswith("SSH failed login, HTTP 404"))
+        self.assertEqual(self.counts("45.1.1.2"), (2, 1))
+        self.assertEqual(self.listed(), ["45.1.1.1", "45.1.1.2"])
+
     def test_show_and_stats(self):
         self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
         self.scan()
@@ -519,7 +541,7 @@ class ExportTests(ScanTests):
             return f.read()
 
     def ip_lines(self):
-        return [l for l in self.read().splitlines() if not l.startswith("#")]
+        return ib.ips_in_text(self.read())
 
     def test_export_sorted_unique_with_header(self):
         self.append(self.auth, self.ssh_fail("45.1.1.10", 3) + self.ssh_fail("2a01:4f8::1", 3)
@@ -556,7 +578,32 @@ class ExportTests(ScanTests):
         self.scan()
         self.export()
         self.export("--no-header")  # header change alone triggers a rewrite
+        self.assertEqual(self.read(), "45.1.1.1 # SSH failed login\n")
+        self.export("--no-header", "--no-reasons")
         self.assertEqual(self.read(), "45.1.1.1\n")
+
+    def test_export_reasons(self):
+        with open(os.path.join(self.d, "watch-users.txt"), "w") as f:
+            f.write("root\n")
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3)
+                    + "Dec  9 10:00:00 web sshd[77]: Connection closed by authenticating "
+                      "user root 45.1.1.2 port 1 [preauth]\n")
+        self.append(self.access, self.http_404("45.1.1.2", 2))
+        self.scan()
+        self.export()
+        body = [l for l in self.read().splitlines() if not l.startswith("#")]
+        self.assertEqual(body, ["45.1.1.1 # SSH failed login",
+                                "45.1.1.2 # SSH watched user (root), HTTP 404"])
+        self.assertIn("# Format: IP # reason", self.read())
+        # More of the same kind of failure: reason, and file, unchanged.
+        self.append(self.auth, self.ssh_fail("45.1.1.1"))
+        self.scan()
+        self.assertIn("Unchanged", self.export())
+        # A new kind of failure changes the reason and the file.
+        self.append(self.access, self.http_404("45.1.1.1"))
+        self.scan()
+        self.assertIn("Wrote", self.export())
+        self.assertIn("45.1.1.1 # SSH failed login, HTTP 404", self.read())
 
     def test_export_empty(self):
         self.scan()
@@ -619,7 +666,7 @@ class PublishTests(ScanTests):
 
     def remote_file(self):
         text = run_git("--git-dir", self.remote, "show", "main:blocklist/blocklist.txt")
-        return [l for l in text.splitlines() if not l.startswith("#")]
+        return ib.ips_in_text(text)
 
     def test_first_publish_into_empty_repo(self):
         self.append(self.auth, self.ssh_fail("45.1.1.1", 3))

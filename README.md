@@ -23,19 +23,24 @@ firewall.
 # IP blocklist: IPs with 3 or more failed logins or 404 errors
 # Entries: 1234
 # Updated: 2026-12-08 00:12:31 UTC
-45.10.0.1
-45.10.0.9
-2a01:4f8::1
+# Format: IP # reason (ignore everything from '#' to the end of a line)
+45.10.0.1 # SSH failed login
+45.10.0.9 # SSH watched user (root), HTTP 404
+2a01:4f8::1 # HTTP 404
 ```
 
-- Lines starting with `#` are comments. Skip them.
-- After that there is one IP per line: IPv4 first, then IPv6, each in numeric order.
+- There is one IP per line: IPv4 first, then IPv6, each in numeric order.
+- After each IP, a `#` comment says why it is listed:
+  - `SSH failed login`: failed SSH logins.
+  - `SSH watched user (...)`: SSH attempts as a watched username such as `root`.
+  - `HTTP 404`: requests for pages that don't exist.
+- Ignore everything from `#` to the end of a line. The lines at the top are comments too.
 - No IP appears twice.
-- The file only changes when the list changes, so its git history is a record of what was added and when.
+- The file only changes when the list changes, including when an IP gets a new kind of reason, so its git history is a record of what was added and when.
 
 ## Using the list
 
-All the examples below download the list, ignore the comment lines, and load
+All the examples below download the list, strip the `#` comments, and load
 the IPs into a firewall set. Run them as root. To keep the list current, run
 the same commands from a daily cron job.
 
@@ -59,8 +64,8 @@ URL=https://raw.githubusercontent.com/chezokid44/ip-block-list/main/blocklist/bl
 curl -fsSL "$URL" -o /tmp/blocklist.txt && {
   echo "flush set inet blocklist v4"
   echo "flush set inet blocklist v6"
-  grep -v '^#' /tmp/blocklist.txt | grep -v ':' | sed 's/.*/add element inet blocklist v4 { & }/'
-  grep -v '^#' /tmp/blocklist.txt | grep ':'    | sed 's/.*/add element inet blocklist v6 { & }/'
+  sed 's/#.*//; s/[[:space:]]//g; /^$/d' /tmp/blocklist.txt | grep -v ':' | sed 's/.*/add element inet blocklist v4 { & }/'
+  sed 's/#.*//; s/[[:space:]]//g; /^$/d' /tmp/blocklist.txt | grep ':'    | sed 's/.*/add element inet blocklist v6 { & }/'
 } > /tmp/blocklist.nft && nft -f /tmp/blocklist.nft
 ```
 
@@ -84,8 +89,8 @@ URL=https://raw.githubusercontent.com/chezokid44/ip-block-list/main/blocklist/bl
 curl -fsSL "$URL" -o /tmp/blocklist.txt && {
   echo "create blocklist4-new hash:ip family inet maxelem 1000000 -exist"
   echo "create blocklist6-new hash:ip family inet6 maxelem 1000000 -exist"
-  grep -v '^#' /tmp/blocklist.txt | grep -v ':' | sed 's/^/add blocklist4-new /'
-  grep -v '^#' /tmp/blocklist.txt | grep ':'    | sed 's/^/add blocklist6-new /'
+  sed 's/#.*//; s/[[:space:]]//g; /^$/d' /tmp/blocklist.txt | grep -v ':' | sed 's/^/add blocklist4-new /'
+  sed 's/#.*//; s/[[:space:]]//g; /^$/d' /tmp/blocklist.txt | grep ':'    | sed 's/^/add blocklist6-new /'
 } | ipset restore -exist && ipset swap blocklist4-new blocklist4 && ipset swap blocklist6-new blocklist6 \
   && ipset destroy blocklist4-new && ipset destroy blocklist6-new
 ```

@@ -4,6 +4,7 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.3.0 | Reason each IP is listed | latest `main` when released |
 | v1.2.0 | Watched SSH usernames | latest `main` when released |
 | v1.1.0 | List all IPs seen; manage the allowlist from the command line | latest `main` when released |
 | v1.0.1 | Fix: database error when run without sudo | latest `main` when released |
@@ -12,6 +13,16 @@ Each step of the build is a release. The tag must point at the commit listed.
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.3.0: Reason each IP is listed
+
+- Each IP now records why it was counted: `SSH failed login`, `SSH watched user (root, ...)`, and `HTTP 404` (or any other status you count).
+- The reason is stored in the database, shown in a new REASON column in `ip-blocklist list --all`, and shown by `ip-blocklist show IP`, along with counts per kind.
+- `blocklist.txt` now has a reason after each IP, for example `45.10.0.1 # SSH failed login`. **If you use the list, strip everything from `#` to the end of each line.** The firewall examples in the README now do this. Use `[export] reasons = no` or `export --no-reasons` for IPs only.
+- Reasons leave out counts, so the file only changes when an IP is added or gets a new kind of reason.
+- Existing databases are upgraded automatically. Their reasons are filled in from the counts they already had.
+
+Update with `sudo ip-blocklist-update`.
 
 ## v1.2.0: Watched SSH usernames
 
