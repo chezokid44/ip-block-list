@@ -16,6 +16,10 @@ Commands:
             set NAME VALUE | reset NAME (changes apply straight away)
   block     what listed IPs are blocked from: block all | ssh | web | both
   allow     IPs never blocked: allow list | add IP [-m NOTE] | remove IP
+  usernames block IPs that try a listed SSH username: usernames status |
+            list | blocked | unblock IP|all | allow list|add NAME|remove NAME
+  watch     follow the SSH log and block IPs that try a listed username
+            (the ip-blocklist-firewall-usernames service runs this)
   update    install the newest ip-blocklist-firewall release from GitHub
 
 The firewall is made to match the list exactly: IPs added to the list are
@@ -28,10 +32,12 @@ import argparse
 import configparser
 import datetime
 import fcntl
+import fnmatch
 import hashlib
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -49,6 +55,8 @@ REPO = "chezokid44/ip-block-list"
 DEFAULT_CONFIG_PATH = "/etc/ip-blocklist-firewall/config.ini"
 DEFAULT_URL = (f"https://raw.githubusercontent.com/{REPO}/main/"
                "blocklist/blocklist.txt")
+DEFAULT_USERNAMES_URL = (f"https://raw.githubusercontent.com/{REPO}/main/"
+                         "blocklist/usernames.txt")
 
 DEFAULTS = {
     "source": {
@@ -81,6 +89,21 @@ DEFAULTS = {
         # Write up to this many dropped packets a minute to the kernel log
         # (shown by `ip-blocklist-firewall log --drops`). 0 = off.
         "drops_per_minute": "10",
+    },
+    "usernames": {
+        # yes: an IP that tries a username on the usernames list over SSH
+        # is blocked straight away, like a listed IP (see block).
+        "block_usernames": "yes",
+        "usernames_url": DEFAULT_USERNAMES_URL,
+        # Usernames (or patterns like mike*) that never get an IP blocked.
+        "usernames_allowlist": "/etc/ip-blocklist-firewall/usernames-allow.txt "
+                               "/etc/ip-blocklist/usernames-allow.txt",
+        # Never block for a name that is a login account here (UID 1000+),
+        # so mistyping your own password can't lock you out.
+        "skip_local_users": "yes",
+        # Where sshd logs: auto (the journal, else /var/log/auth.log),
+        # journald, or a log file path.
+        "ssh_log": "auto",
     },
 }
 
@@ -135,6 +158,24 @@ class Config:
         self.log_drops = cp.getint("log", "drops_per_minute")
         if not 0 <= self.log_drops <= 10000:
             raise Error("[log] drops_per_minute must be between 0 and 10000")
+        try:
+            self.block_usernames = cp.getboolean("usernames", "block_usernames")
+            self.skip_local_users = cp.getboolean("usernames", "skip_local_users")
+        except ValueError as e:
+            raise Error(f"[usernames] {e} (use yes or no)")
+        self.usernames_url = cp.get("usernames", "usernames_url").strip()
+        self.usernames_allow_files = cp.get("usernames", "usernames_allowlist").split()
+        self.ssh_log = cp.get("usernames", "ssh_log").strip() or "auto"
+        if self.ssh_log not in ("auto", "journald") and not self.ssh_log.startswith("/"):
+            raise Error("[usernames] ssh_log must be auto, journald or a file path")
+
+    @property
+    def usernames_cache(self):
+        return os.path.join(self.state_dir, "usernames.txt")
+
+    @property
+    def username_blocks_file(self):
+        return os.path.join(self.state_dir, "username-blocks.txt")
 
     @property
     def cache_file(self):
@@ -268,6 +309,107 @@ def net_text(net):
     if net.prefixlen == net.max_prefixlen:
         return str(net.network_address)
     return str(net)
+
+
+# ---------------------------------------------------------------- usernames
+
+USERNAME = re.compile(r"^[^\s#:]{1,64}$")
+# What a name on the downloaded list may look like (as the scanner publishes).
+LIST_USERNAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}\$?$")
+SSHD_TAG = re.compile(r"\bsshd(?:-session)?\[(\d+)\]: ")
+REPEATED = re.compile(r"^message repeated \d+ times: \[ ?(.*?) ?\]$")
+# sshd lines that name the username a connection tried: (name, ip).
+SSH_USERNAME = [
+    re.compile(r"^Failed \S+ for (?:invalid user )?(.*?) from (\S+)(?: port \d+|$)"),
+    re.compile(r"^Invalid user (.*?) from (\S+)(?: port \d+|$)"),
+    re.compile(r"^(?:Connection closed by|Disconnected from|Connection reset by) "
+               r"(?:authenticating|invalid) user (.*?) (\S+) port \d+"),
+]
+USERNAME_REASON = "tried SSH username "
+
+
+def parse_ssh_username(message):
+    """(username, ip network) for an sshd message naming the user tried."""
+    message = message.strip()
+    m = REPEATED.match(message)
+    if m:
+        message = m.group(1)
+    for pattern in SSH_USERNAME:
+        m = pattern.match(message)
+        if m:
+            net = parse_network(m.group(2))
+            if net is None or not m.group(1) or net.prefixlen != net.max_prefixlen:
+                return None
+            return m.group(1), net
+    return None
+
+
+def parse_usernames(text):
+    """(names, bad_line_count) of a usernames list: one per line, '#' comments."""
+    names, bad = set(), 0
+    for line in (text or "").splitlines():
+        word = line.split("#", 1)[0].strip()
+        if not word:
+            continue
+        if LIST_USERNAME.match(word):
+            names.add(word)
+        else:
+            bad += 1
+    return names, bad
+
+
+def read_name_patterns(paths):
+    """Usernames and patterns (mike*) from allowlist files; missing files skipped."""
+    out = []
+    for path in paths:
+        for line in read_text(path).splitlines():
+            word = line.split("#", 1)[0].strip()
+            if word and word not in out:
+                out.append(word)
+    return out
+
+
+def name_allowed(name, patterns):
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def local_login_users():
+    """Login accounts of this machine (UID 1000 and up, not nobody)."""
+    try:
+        return {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
+    except OSError:
+        return set()
+
+
+def read_username_blocks(cfg):
+    """{ip text: (username, since)} of IPs blocked for trying a listed name."""
+    blocks = {}
+    for line in read_text(cfg.username_blocks_file).splitlines():
+        ip, _, rest = line.partition("#")
+        net = parse_network(ip.strip()) if ip.strip() else None
+        if net is None:
+            continue
+        m = re.match(rf"\s*{USERNAME_REASON}(\S+)(?: since (.*))?$", rest)
+        blocks[net_text(net)] = (m.group(1), (m.group(2) or "").strip()) if m else ("?", "")
+    return blocks
+
+
+def write_username_blocks(cfg, blocks):
+    lines = ["# IPs blocked by ip-blocklist-firewall for trying a listed SSH username.",
+             "# Unblock with: sudo ip-blocklist-firewall usernames unblock IP"]
+    for ip in sorted(blocks, key=lambda t: sort_key(parse_network(t))):
+        name, since = blocks[ip]
+        lines.append(f"{ip} # {USERNAME_REASON}{name}" + (f" since {since}" if since else ""))
+    write_atomic(cfg.username_blocks_file, "\n".join(lines) + "\n")
+
+
+def full_list(cfg, cached):
+    """The downloaded list plus, when username blocking is on, the IPs this
+    machine blocked for trying a listed username. None if there is neither."""
+    extra = read_text(cfg.username_blocks_file) if cfg.block_usernames else ""
+    if cached is None and not extra.strip():
+        return None
+    return (cached or "") + "\n" + extra
 
 
 # ---------------------------------------------------------------- download
@@ -882,11 +1024,14 @@ def cmd_sync(cfg, args):
             state["downloaded_at"] = now_text()
     state["checked_at"] = now_text()
 
-    if cached is None:
+    if cfg.block_usernames:
+        sync_usernames(cfg, state)
+    text = full_list(cfg, cached)
+    if text is None:
         raise Error("Nothing to apply yet.")
     # Always re-apply, even when the list is unchanged: this puts the rules
     # back if something (a firewall reload) took them out.
-    new, old, skipped = apply_text(cfg, backend, cached, state)
+    new, old, skipped = apply_text(cfg, backend, text, state)
     state.pop("last_error", None)
     save_state(cfg, state)
     added, removed = len(new - old), len(old - new)
@@ -894,19 +1039,48 @@ def cmd_sync(cfg, args):
                f"{backend.name} (+{added} -{removed})"
                + (f", {skipped} skipped by allowlist or as private" if skipped else "")
                + dropped_text(backend))
-    log_lines(cfg, change_lines(new, old, parse_reasons(cached)) + [f"sync: {summary}"])
+    log_lines(cfg, change_lines(new, old, parse_reasons(text)) + [f"sync: {summary}"])
     print(summary)
     return 0
 
 
+def sync_usernames(cfg, state):
+    """Download the usernames list (a failure keeps the last one)."""
+    have_cache = os.path.exists(cfg.usernames_cache)
+    etag = (state.get("usernames_etag")
+            if have_cache and state.get("usernames_url") == cfg.usernames_url else None)
+    try:
+        status, text, new_etag = download(cfg.usernames_url, cfg.timeout, etag)
+    except Error as e:
+        print(f"Usernames list: {e}. Keeping the last one.", file=sys.stderr)
+        log_lines(cfg, [f"WARNING usernames list: {e}. Keeping the last one."])
+        return
+    if status != 200:
+        return
+    names, bad = parse_usernames(text)
+    if bad and not names:
+        log_lines(cfg, ["WARNING the usernames download has no usernames in it "
+                        "(an error page?). Keeping the last one."])
+        print("Usernames list: the download has no usernames in it. Keeping the last one.",
+              file=sys.stderr)
+        return
+    old, _ = parse_usernames(read_text(cfg.usernames_cache))
+    write_atomic(cfg.usernames_cache, text)
+    state.update({"usernames_etag": new_etag, "usernames_url": cfg.usernames_url,
+                  "usernames_downloaded_at": now_text()})
+    if names != old:
+        log_lines(cfg, [f"usernames list: {len(names)} usernames "
+                        f"(+{len(names - old)} -{len(old - names)})"])
+
+
 def cmd_restore(cfg, args):
-    cached = read_cache(cfg)
-    if cached is None:
+    text = full_list(cfg, read_cache(cfg))
+    if text is None:
         print("No list downloaded yet; nothing to restore.")
         return 0
     backend = pick_backend(cfg)
     state = load_state(cfg)
-    new, _, _ = apply_text(cfg, backend, cached, state)
+    new, _, _ = apply_text(cfg, backend, text, state)
     state.pop("last_error", None)
     save_state(cfg, state)
     summary = (f"Restored {len(new)} blocked IPs on {describe_scope(cfg.ports)} "
@@ -975,6 +1149,7 @@ def cmd_status(cfg, args):
     print(f"Packets dropped:  {'unknown' if dropped is None else dropped}"
           " (since the rules were loaded or the machine started)")
     print(f"Activity log:     {cfg.log_file or 'off'}   (ip-blocklist-firewall log)")
+    print(f"Usernames:        {usernames_summary(cfg)}")
     if cfg.log_drops and dropped and os.geteuid() == 0:
         recent = read_kernel_drops(5)
         print("\nLatest blocked connections (all: ip-blocklist-firewall log --drops):")
@@ -1125,11 +1300,35 @@ def cmd_check(cfg, args):
     for t in load_state(cfg).get("blocked", []):
         n = parse_network(t)
         if n.version == ip.version and addr in n:
+            why = read_username_blocks(cfg).get(t) if cfg.block_usernames else None
             print(f"{addr} is blocked on {describe_scope(cfg.ports)}"
-                  + ("" if t == str(addr) else f" (by {t})") + ".")
+                  + ("" if t == str(addr) else f" (by {t})")
+                  + (f", because it {USERNAME_REASON}{why[0]}" if why else "") + ".")
             return 0
     print(f"{addr} is not on the list.")
     return 1
+
+
+def watcher_state():
+    """'active', 'inactive', ... of the usernames service, or None without systemd."""
+    if not (os.path.isdir("/run/systemd/system") and have("systemctl")):
+        return None
+    return run(["systemctl", "is-active", WATCH_SERVICE], check=False).stdout.strip() or "unknown"
+
+
+def usernames_summary(cfg):
+    if not cfg.block_usernames:
+        return "off (block_usernames = no)"
+    names, _ = parse_usernames(read_text(cfg.usernames_cache))
+    blocked = len(read_username_blocks(cfg))
+    text = (f"{len(names)} listed, {blocked} IP{'' if blocked == 1 else 's'} "
+            "blocked for trying one")
+    if cfg.block == "web":
+        text += "; NOT ACTIVE: block = web leaves SSH open (use all, ssh or both)"
+    state = watcher_state()
+    if state and state != "active":
+        text += f"; PROBLEM: the {WATCH_SERVICE} service is {state}"
+    return text
 
 
 def cmd_remove(cfg, args):
@@ -1223,7 +1422,13 @@ SETTING_HELP = {
     "directory": "where the last good list is kept",
     "file": "activity log file (empty = off)",
     "drops_per_minute": "dropped packets written to the kernel log a minute (0 = off)",
+    "block_usernames": "block IPs that try a listed SSH username: yes or no",
+    "usernames_url": "the usernames list to follow",
+    "usernames_allowlist": "files of usernames that never get an IP blocked",
+    "skip_local_users": "never block for a login account of this machine: yes or no",
+    "ssh_log": "where sshd logs: auto, journald or a file path",
 }
+WATCH_SERVICE = "ip-blocklist-firewall-usernames.service"
 TIMER_DROPIN = "/etc/systemd/system/ip-blocklist-firewall.timer.d/interval.conf"
 
 
@@ -1400,8 +1605,21 @@ def cmd_config(cfg, args):
     if key == "interval":
         print("The timer now uses the new interval.")
         return 0
-    return apply_after_change(new_cfg, args, download=(key == "url"),
-                              rules=sec in ("firewall", "log"))
+    if sec == "usernames" or key == "block":
+        restart_watcher(new_cfg)
+    return apply_after_change(new_cfg, args, download=key in ("url", "usernames_url"),
+                              rules=sec in ("firewall", "log") or key == "block_usernames")
+
+
+def restart_watcher(cfg):
+    """Start, restart or stop the usernames service to match the settings."""
+    if watcher_state() is None:
+        return
+    if cfg.block_usernames:
+        run(["systemctl", "enable", WATCH_SERVICE], check=False)
+        run(["systemctl", "restart", WATCH_SERVICE], check=False)
+    else:
+        run(["systemctl", "disable", "--now", WATCH_SERVICE], check=False)
 
 
 def apply_after_change(cfg, args, download=False, rules=True):
@@ -1410,7 +1628,7 @@ def apply_after_change(cfg, args, download=False, rules=True):
         if not download and not rules:
             print("Takes effect at the next sync.")
         return 0
-    if read_cache(cfg) is None and not download:
+    if full_list(cfg, read_cache(cfg)) is None and not download:
         print("No list downloaded yet; it will be applied at the next sync.")
         return 0
     with Lock(cfg.lock_file):
@@ -1418,7 +1636,7 @@ def apply_after_change(cfg, args, download=False, rules=True):
             return cmd_sync(cfg, argparse.Namespace(force=False))
         backend = pick_backend(cfg)
         state = load_state(cfg)
-        cached = read_cache(cfg)
+        cached = full_list(cfg, read_cache(cfg))
         new, old, skipped = apply_text(cfg, backend, cached, state)
         save_state(cfg, state)
         summary = (f"Now {len(new)} IPs blocked on {describe_scope(cfg.ports)} with "
@@ -1509,6 +1727,280 @@ def cmd_allow(cfg, args):
     return apply_after_change(cfg, args)
 
 
+# ---------------------------------------------------------------- usernames: watch and commands
+
+def follow_ssh_log(cfg):
+    """Yield (message, pid) for each new sshd line, forever."""
+    source = cfg.ssh_log
+    if source == "auto":
+        source = ("journald" if have("journalctl") and os.path.isdir("/run/systemd/journal")
+                  else "/var/log/auth.log")
+    if source == "journald":
+        cmd = ["journalctl", "-f", "-n", "0", "-o", "json",
+               "-t", "sshd", "-t", "sshd-session"]
+        print("Following sshd in the journal.", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace")
+        for line in proc.stdout:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            msg = entry.get("MESSAGE")
+            if isinstance(msg, list):  # not valid UTF-8: sent as bytes
+                msg = bytes(msg).decode("utf-8", "replace")
+            if isinstance(msg, str):
+                yield msg, entry.get("_PID")
+        raise Error(f"journalctl stopped (exit code {proc.wait()})")
+    print(f"Following sshd in {source}.", flush=True)
+    for line in follow_file(source):
+        m = SSHD_TAG.search(line)
+        if m:
+            yield line[m.end():], m.group(1)
+
+
+def follow_file(path, poll=1.0):
+    """Yield lines added to path from now on, following log rotation."""
+    f, inode, from_start = None, None, False
+    while True:
+        if f is None:
+            try:
+                f = open(path, encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                time.sleep(poll)
+                from_start = True  # a file that appears later is all new
+                continue
+            inode = os.fstat(f.fileno()).st_ino
+            if not from_start:
+                f.seek(0, os.SEEK_END)
+        line = f.readline()
+        if line:
+            yield line
+            continue
+        try:
+            rotated = os.stat(path).st_ino != inode
+        except FileNotFoundError:
+            rotated = True
+        if rotated:
+            f.close()
+            f, from_start = None, True  # the new file: read it from its start
+        else:
+            time.sleep(poll)
+
+
+class UsernameGuard:
+    """Decides whether an sshd line means an IP should be blocked."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._stamp = None
+        self.reload()
+
+    def _files(self):
+        return [self.cfg.usernames_cache, *self.cfg.usernames_allow_files,
+                *self.cfg.allowlist_files, self.cfg.state_file]
+
+    def reload(self):
+        stamp = []
+        for path in self._files():
+            try:
+                st = os.stat(path)
+                stamp.append((st.st_ino, st.st_mtime_ns))
+            except OSError:
+                stamp.append(None)
+        if stamp == self._stamp:
+            return
+        self._stamp = stamp
+        self.names, _ = parse_usernames(read_text(self.cfg.usernames_cache))
+        self.allowed = read_name_patterns(self.cfg.usernames_allow_files)
+        self.allow_ips = read_allowlist(self.cfg.allowlist_files)
+        self.local = local_login_users() if self.cfg.skip_local_users else set()
+        self.blocked = set(load_state(self.cfg).get("blocked", []))
+
+    def check(self, message):
+        """(ip text, username) to block, or None."""
+        tried = parse_ssh_username(message)
+        if not tried:
+            return None
+        name, net = tried
+        self.reload()
+        if name not in self.names or name in self.local or name_allowed(name, self.allowed):
+            return None
+        if never_block(net) or any(a.version == net.version and net.overlaps(a)
+                                   for a in self.allow_ips):
+            return None
+        ip = net_text(net)
+        if ip in self.blocked or any(
+                "/" in b and net.subnet_of(parse_network(b))
+                for b in self.blocked if parse_network(b).version == net.version):
+            return None
+        return ip, name
+
+
+def block_for_username(cfg, ip, name):
+    """Add ip to this machine's username blocks and put it in the firewall."""
+    with Lock(cfg.lock_file):
+        blocks = read_username_blocks(cfg)
+        if ip in blocks:
+            return False
+        blocks[ip] = (name, now_text())
+        write_username_blocks(cfg, blocks)
+        backend = pick_backend(cfg)
+        state = load_state(cfg)
+        text = full_list(cfg, read_cache(cfg))
+        new, old, _ = apply_text(cfg, backend, text, state)
+        save_state(cfg, state)
+    log_lines(cfg, [f"blocked {ip} ({USERNAME_REASON}{name})"])
+    print(f"Blocked {ip}: {USERNAME_REASON}{name}", flush=True)
+    return True
+
+
+def cmd_watch(cfg, args):
+    if not cfg.block_usernames:
+        print("Username blocking is off (block_usernames = no); nothing to watch.")
+        return 0
+    if cfg.block == "web":
+        print("block = web leaves SSH open, so IPs that try a listed username "
+              "would not be cut off from SSH. Not watching. Use: "
+              f"sudo {PACKAGE} block all (or ssh, both).")
+        return 0
+    guard = UsernameGuard(cfg)
+    print(f"Watching for {len(guard.names)} listed SSH usernames.", flush=True)
+    for message, _pid in follow_ssh_log(cfg):
+        hit = guard.check(message)
+        if not hit:
+            continue
+        try:
+            if block_for_username(cfg, *hit):
+                guard.blocked.add(hit[0])
+        except Error as e:
+            print(f"error: could not block {hit[0]}: {e}", file=sys.stderr, flush=True)
+            log_lines(cfg, [f"ERROR blocking {hit[0]} ({USERNAME_REASON}{hit[1]}): {e}"])
+    return 1
+
+
+def own_usernames_allowlist(cfg):
+    if not cfg.usernames_allow_files:
+        raise Error("No usernames allowlist file is set ([usernames] usernames_allowlist).")
+    return cfg.usernames_allow_files[0]
+
+
+def cmd_usernames(cfg, args):
+    action = args.action or "status"
+    if action == "status":
+        print(f"Username blocking: {usernames_summary(cfg)}")
+        print(f"List URL:          {cfg.usernames_url}")
+        state = load_state(cfg)
+        print(f"Last download:     {state.get('usernames_downloaded_at', 'never')}")
+        allowed = read_name_patterns(cfg.usernames_allow_files)
+        print(f"Never blocked for: {', '.join(allowed) if allowed else '(none)'}"
+              + ("  + login accounts of this machine" if cfg.skip_local_users else ""))
+        svc = watcher_state()
+        if svc is not None:
+            print(f"Watcher service:   {svc} ({WATCH_SERVICE})")
+        print(f"\nIPs blocked here: sudo {PACKAGE} usernames blocked")
+        return 0
+    if action == "list":
+        names, _ = parse_usernames(read_text(cfg.usernames_cache))
+        if not names:
+            print("No usernames list downloaded yet (it comes with the next sync).")
+        allowed = read_name_patterns(cfg.usernames_allow_files)
+        local = local_login_users() if cfg.skip_local_users else set()
+        for n in sorted(names):
+            note = (" (allowlisted: never blocked)" if name_allowed(n, allowed) else
+                    " (login account here: never blocked)" if n in local else "")
+            print(n + note)
+        return 0
+    if action == "blocked":
+        blocks = read_username_blocks(cfg)
+        if not blocks:
+            print("No IPs have been blocked for trying a listed username.")
+        for ip in sorted(blocks, key=lambda t: sort_key(parse_network(t))):
+            name, since = blocks[ip]
+            print(f"{ip:<40} tried {name:<20} {since}")
+        return 0
+
+    if os.geteuid() != 0 and not os.environ.get("IP_BLOCKLIST_FW_NO_ROOT"):
+        raise Error(f"Run this as root: sudo {PACKAGE} usernames {action} ...")
+    if action == "unblock":
+        blocks = read_username_blocks(cfg)
+        if args.target == "all":
+            gone = list(blocks)
+        else:
+            net = parse_network(args.target)
+            if net is None:
+                raise Error(f"Not an IP address: {args.target} (or use: unblock all)")
+            gone = [net_text(net)] if net_text(net) in blocks else []
+            if not gone:
+                raise Error(f"{net_text(net)} was not blocked for a username "
+                            f"(see: {PACKAGE} usernames blocked).")
+        for ip in gone:
+            del blocks[ip]
+        write_username_blocks(cfg, blocks)
+        print(f"Unblocked {len(gone)} IP{'' if len(gone) == 1 else 's'}.")
+        return apply_after_change(cfg, args)
+
+    # allow
+    if args.allow_action == "list":
+        found = False
+        for path in cfg.usernames_allow_files:
+            names = read_name_patterns([path])
+            if names:
+                found = True
+                print(f"{path}:")
+                for n in names:
+                    print(f"  {n}")
+        if not found:
+            print(f"The usernames allowlist is empty. Add your own with: "
+                  f"sudo {PACKAGE} usernames allow add NAME")
+        if cfg.skip_local_users:
+            print("Login accounts of this machine (UID 1000 and up) are never blocked for anyway.")
+        return 0
+    if not args.names:
+        raise Error(f"Give one or more usernames: usernames allow {args.allow_action} NAME")
+    path = own_usernames_allowlist(cfg)
+    lines = read_text(path).splitlines(keepends=True)
+    current = read_name_patterns([path])
+    changed = False
+    for name in args.names:
+        if not USERNAME.match(name):
+            raise Error(f"Not a valid username: {name!r}")
+        if args.allow_action == "add":
+            if name in current:
+                print(f"{name} is already on the usernames allowlist.")
+                continue
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines.append(name + "\n")
+            current.append(name)
+            print(f"Added {name}: trying it will never get an IP blocked.")
+            log_lines(cfg, [f"config: usernames allowlist add {name}"])
+        else:
+            keep = [l for l in lines if l.split("#", 1)[0].strip() != name]
+            if len(keep) == len(lines):
+                raise Error(f"{name} is not in {path}.")
+            lines = keep
+            print(f"Removed {name} from {path}.")
+            log_lines(cfg, [f"config: usernames allowlist remove {name}"])
+        changed = True
+    if not changed:
+        return 0
+    write_atomic(path, "".join(lines))
+    if args.allow_action != "add":
+        return 0
+    # Unblock IPs that were blocked only for a name that is now allowed.
+    blocks = read_username_blocks(cfg)
+    gone = [ip for ip, (n, _) in blocks.items() if name_allowed(n, args.names)]
+    if not gone:
+        return 0
+    for ip in gone:
+        del blocks[ip]
+    write_username_blocks(cfg, blocks)
+    print(f"Unblocked {len(gone)} IP{'' if len(gone) == 1 else 's'} that had tried "
+          f"{'it' if len(args.names) == 1 else 'them'}.")
+    return apply_after_change(cfg, args)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog=PACKAGE, description=__doc__.split("\n\n")[0],
@@ -1554,12 +2046,24 @@ def main(argv=None):
     q.add_argument("-m", "--note", help="a note saved next to it")
     q = asub.add_parser("remove", help="take an entry off the allowlist")
     q.add_argument("entry")
+    p = sub.add_parser("usernames", help="block IPs that try a listed SSH username")
+    usub = p.add_subparsers(dest="action")
+    usub.add_parser("status", help="is username blocking on, and how many IPs it blocked")
+    usub.add_parser("list", help="the usernames on the downloaded list")
+    usub.add_parser("blocked", help="IPs blocked here for trying a listed username")
+    q = usub.add_parser("unblock", help="unblock an IP blocked for a username (or all)")
+    q.add_argument("target", metavar="IP|all")
+    q = usub.add_parser("allow", help="usernames that never get an IP blocked: list | add | remove")
+    q.add_argument("allow_action", choices=["list", "add", "remove"])
+    q.add_argument("names", nargs="*", help="usernames, or patterns like mike*")
+    sub.add_parser("watch", help="follow the SSH log and block IPs that try a "
+                   "listed username (run by the usernames service)")
     p = sub.add_parser("update", help="install the newest release from GitHub")
     p.add_argument("--check", action="store_true", help="only say whether an update is available")
     p.add_argument("--force", action="store_true", help="reinstall even if up to date")
     args = ap.parse_args(argv)
 
-    needs_root = args.command in ("sync", "restore", "remove") or (
+    needs_root = args.command in ("sync", "restore", "remove", "watch") or (
         args.command == "update" and not args.check)
     if needs_root and os.geteuid() != 0 and not os.environ.get("IP_BLOCKLIST_FW_NO_ROOT"):
         print(f"Run this as root: sudo {PACKAGE} {args.command}", file=sys.stderr)
@@ -1576,7 +2080,8 @@ def main(argv=None):
         func = {"sync": cmd_sync, "restore": cmd_restore, "status": cmd_status,
                 "check": cmd_check, "remove": cmd_remove, "update": cmd_update,
                 "log": cmd_log, "config": cmd_config, "block": cmd_block,
-                "allow": cmd_allow}[args.command]
+                "allow": cmd_allow, "usernames": cmd_usernames,
+                "watch": cmd_watch}[args.command]
         if args.command in ("sync", "restore", "remove"):
             with Lock(cfg.lock_file):
                 return func(cfg, args)

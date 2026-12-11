@@ -77,6 +77,9 @@ class Base(unittest.TestCase):
             directory = {self.dir}/state
             [log]
             file = {self.dir}/activity.log
+            [usernames]
+            usernames_url = {self.dir}/usernames.txt
+            usernames_allowlist = {self.dir}/usernames-allow.txt
             [firewall]
             allowlist = {self.allow}
             """) + textwrap.dedent(extra))
@@ -741,6 +744,168 @@ class TestConfigCommands(Base):
         state["checked_at"] = recent
         self.assertIn("no sync for", fw.health(state, 0, 0, 3600))
         self.assertTrue(fw.health(state, 0, 0, 86400).startswith("OK"))
+
+
+USERNAMES = """\
+# SSH usernames tried in failed logins (from 2 or more different IPs)
+# Entries: 3
+admin
+oracle
+mike
+"""
+
+
+class TestUsernames(Base):
+    def setUp(self):
+        super().setUp()
+        self.write(os.path.join(self.dir, "usernames.txt"), USERNAMES)
+        patcher = mock.patch.object(fw, "local_login_users", return_value={"mike"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(fw, "watcher_state", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def synced(self, extra=""):
+        cfg = self.config(extra)
+        self.backend = FakeBackend()
+        code, out, err = self.run_main("-c", cfg, "sync", backend=self.backend)
+        self.assertEqual(code, 0, err)
+        return cfg, fw.Config(cfg)
+
+    def test_parse(self):
+        self.assertEqual(fw.parse_ssh_username(
+            "Failed password for invalid user admin from 45.1.1.1 port 22 ssh2"),
+            ("admin", net("45.1.1.1/32")))
+        self.assertEqual(fw.parse_ssh_username(
+            "Connection closed by authenticating user root ::ffff:45.1.1.2 port 22 [preauth]"),
+            ("root", net("45.1.1.2/32")))
+        self.assertEqual(fw.parse_ssh_username(
+            "message repeated 2 times: [ Invalid user pi from 2a01:4f8::9 port 9]"),
+            ("pi", net("2a01:4f8::9/128")))
+        self.assertIsNone(fw.parse_ssh_username("Accepted password for mike from 45.1.1.1 port 1 ssh2"))
+        self.assertEqual(fw.parse_usernames(USERNAMES + "bad name\n<html>\n"),
+                         ({"admin", "oracle", "mike"}, 2))
+
+    def test_sync_downloads_usernames_list(self):
+        cfg, c = self.synced()
+        self.assertEqual(fw.parse_usernames(fw.read_text(c.usernames_cache))[0],
+                         {"admin", "oracle", "mike"})
+        self.assertIn("usernames list: 3 usernames (+3 -0)", self.read_log())
+        # An error page doesn't replace it.
+        self.write(os.path.join(self.dir, "usernames.txt"), "<html> oops </html>\n")
+        self.run_main("-c", cfg, "sync")
+        self.assertEqual(len(fw.parse_usernames(fw.read_text(c.usernames_cache))[0]), 3)
+        self.assertIn("no usernames in it", self.read_log())
+
+    def test_guard(self):
+        self.write(os.path.join(self.dir, "usernames-allow.txt"), "orac*\n")
+        self.write(self.allow, "45.9.9.9\n")
+        cfg, c = self.synced()
+        g = fw.UsernameGuard(c)
+        msg = "Invalid user {} from {} port 22"
+        self.assertEqual(g.check(msg.format("admin", "45.1.1.1")), ("45.1.1.1", "admin"))
+        self.assertIsNone(g.check(msg.format("root", "45.1.1.1")))      # not listed
+        self.assertIsNone(g.check(msg.format("oracle", "45.1.1.1")))    # allowlisted pattern
+        self.assertIsNone(g.check(msg.format("mike", "45.1.1.1")))      # local account
+        self.assertIsNone(g.check(msg.format("admin", "192.168.1.9")))  # private
+        self.assertIsNone(g.check(msg.format("admin", "45.9.9.9")))     # allowlisted IP
+        self.assertIsNone(g.check(msg.format("admin", "2.57.121.112")))  # already listed
+
+    def test_block_check_unblock(self):
+        cfg, c = self.synced()
+        with mock.patch.object(fw, "pick_backend", return_value=self.backend):
+            self.assertTrue(fw.block_for_username(c, "45.1.1.1", "admin"))
+            self.assertFalse(fw.block_for_username(c, "45.1.1.1", "admin"))
+        self.assertIn(net("45.1.1.1/32"), self.backend.applied[-1])
+        self.assertIn("blocked 45.1.1.1 (tried SSH username admin)", self.read_log())
+        code, out, _ = self.run_main("-c", cfg, "check", "45.1.1.1")
+        self.assertIn("because it tried SSH username admin", out)
+        code, out, _ = self.run_main("-c", cfg, "usernames", "blocked")
+        self.assertIn("45.1.1.1", out)
+        # A later sync keeps it.
+        self.run_main("-c", cfg, "sync", backend=self.backend)
+        self.assertIn(net("45.1.1.1/32"), self.backend.applied[-1])
+        code, out, err = self.run_main("-c", cfg, "usernames", "unblock", "45.1.1.1",
+                                       backend=self.backend)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(net("45.1.1.1/32"), self.backend.applied[-1])
+        code, _, err = self.run_main("-c", cfg, "usernames", "unblock", "45.1.1.1")
+        self.assertEqual(code, 1)
+
+    def test_turning_off_unblocks(self):
+        cfg, c = self.synced()
+        with mock.patch.object(fw, "pick_backend", return_value=self.backend):
+            fw.block_for_username(c, "45.1.1.1", "admin")
+        code, out, err = self.run_main("-c", cfg, "config", "set", "block_usernames", "no",
+                                       backend=self.backend)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(net("45.1.1.1/32"), self.backend.applied[-1])
+        code, out, _ = self.run_main("-c", cfg, "usernames")
+        self.assertIn("off (block_usernames = no)", out)
+
+    def test_allow_add_unblocks_and_list(self):
+        cfg, c = self.synced()
+        with mock.patch.object(fw, "pick_backend", return_value=self.backend):
+            fw.block_for_username(c, "45.1.1.1", "admin")
+            fw.block_for_username(c, "45.1.1.2", "oracle")
+        code, out, err = self.run_main("-c", cfg, "usernames", "allow", "add", "admin",
+                                       backend=self.backend)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Unblocked 1 IP", out)
+        self.assertEqual(set(fw.read_username_blocks(c)), {"45.1.1.2"})
+        self.assertNotIn(net("45.1.1.1/32"), self.backend.applied[-1])
+        code, out, _ = self.run_main("-c", cfg, "usernames", "allow", "list")
+        self.assertIn("admin", out)
+        code, out, _ = self.run_main("-c", cfg, "usernames", "list")
+        self.assertIn("admin (allowlisted: never blocked)", out)
+        self.assertIn("mike (login account here: never blocked)", out)
+        code, out, err = self.run_main("-c", cfg, "usernames", "allow", "remove", "admin")
+        self.assertEqual(code, 0, err)
+        code, out, err = self.run_main("-c", cfg, "usernames", "allow", "remove", "admin")
+        self.assertEqual(code, 1)
+        code, out, err = self.run_main("-c", cfg, "usernames", "allow", "add", "bad name")
+        self.assertEqual(code, 1)
+
+    def test_watch(self):
+        cfg, c = self.synced()
+        lines = [("Invalid user admin from 45.1.1.1 port 22", "10"),
+                 ("Failed password for invalid user admin from 45.1.1.1 port 22 ssh2", "10"),
+                 ("Invalid user root from 45.1.1.3 port 22", "11"),
+                 ("Disconnected from invalid user oracle 45.1.1.4 port 22 [preauth]", "12")]
+        with mock.patch.object(fw, "follow_ssh_log", return_value=iter(lines)):
+            code, out, err = self.run_main("-c", cfg, "watch", backend=self.backend)
+        self.assertIn("Watching for 3 listed SSH usernames", out)
+        self.assertEqual(set(fw.read_username_blocks(c)), {"45.1.1.1", "45.1.1.4"})
+        self.assertEqual(out.count("Blocked "), 2)
+        self.assertIn(net("45.1.1.4/32"), self.backend.applied[-1])
+
+    def test_watch_refuses_web_only_and_status_says_so(self):
+        cfg, _ = self.synced("block = web\n")
+        code, out, _ = self.run_main("-c", cfg, "watch")
+        self.assertEqual(code, 0)
+        self.assertIn("Not watching", out)
+        code, out, _ = self.run_main("-c", cfg, "status")
+        self.assertIn("NOT ACTIVE: block = web", out)
+
+    def test_follow_file_across_rotation(self):
+        path = os.path.join(self.dir, "auth.log")
+        self.write(path, "old line\n")
+        steps = [lambda: self.append(path, "new 1\n"),
+                 lambda: (os.rename(path, path + ".1"), self.write(path, "rotated 1\n"))]
+
+        def fake_sleep(_):
+            steps.pop(0)()
+
+        g = fw.follow_file(path, poll=0)
+        with mock.patch.object(fw.time, "sleep", side_effect=fake_sleep):
+            got = [next(g), next(g)]
+        g.close()
+        self.assertEqual(got, ["new 1\n", "rotated 1\n"])
+
+    def append(self, path, text):
+        with open(path, "a") as f:
+            f.write(text)
 
 
 if __name__ == "__main__":

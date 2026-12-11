@@ -1,3 +1,4 @@
 /etc/ip-blocklist-firewall/config.ini
 /etc/ip-blocklist-firewall/allowlist.txt
+/etc/ip-blocklist-firewall/usernames-allow.txt
 /etc/logrotate.d/ip-blocklist-firewall

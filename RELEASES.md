@@ -17,7 +17,8 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 
 | Version | Step | Commit |
 |---------|------|--------|
-| v1.7.1 | Firewall agent: show blocked connections in status | merge of this PR |
+| v1.8.0 | SSH usernames list and blocking IPs that try them | merge of this PR |
+| v1.7.1 | Firewall agent: show blocked connections in status | `01df56a` (merge of PR #6) |
 | v1.7.0 | Firewall agent: change settings from the command line | `826acc1` (merge of PR #5) |
 | v1.6.0 | Firewall agent: activity log and health check | `b760fa2` (merge of PR #4) |
 | v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | `ab5b64f` (merge of PR #2) |
@@ -31,6 +32,27 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.8.0: SSH usernames list and blocking IPs that try them
+
+Scanner (`ip-blocklist`):
+
+- Every username tried in a failed SSH login is now kept in the database (from `Failed password`, `Invalid user` and `Connection closed by authenticating user` lines), once per connection. Attempts from allowlisted or private IPs are not kept.
+- The daily upload publishes the names tried from 2 or more different IPs as a second list, `blocklist/usernames.txt`, next to the blocklist (`[usernames] min_ips`).
+- Login accounts of the server (UID 1000 and up) are never published, and nor are names with odd characters or email addresses.
+- New usernames allowlist for names that must never be published: `sudo ip-blocklist usernames allow add NAME` (patterns like `mike*` work), `allow remove`, `allow list`. Kept in `/etc/ip-blocklist/usernames-allow.txt`.
+- `ip-blocklist usernames list` shows the published names, and `--all` shows every name tried with its count and why it is or isn't published. `stats` shows the totals.
+- Names are recorded from this release on; earlier log lines are not read again.
+
+Firewall agent (`ip-blocklist-firewall`):
+
+- New `ip-blocklist-firewall-usernames` service: it follows the SSH log (the journal, or `/var/log/auth.log`) and blocks an IP the moment it tries a username on the usernames list. The IP is blocked like a listed IP and stays blocked. On by default; turn off with `sudo ip-blocklist-firewall config set block_usernames no`.
+- Usernames allowlist for names that never get an IP blocked, such as your own: `sudo ip-blocklist-firewall usernames allow add NAME` (patterns work). Adding a name unblocks the IPs that were blocked for it.
+- Login accounts of the machine (UID 1000 and up) never get an IP blocked, so a mistyped password can't lock you out. Allowlisted and private IPs are never blocked.
+- `sudo ip-blocklist-firewall usernames` shows whether it is on, `usernames list` the names, `usernames blocked` the IPs it blocked and why, and `usernames unblock IP` (or `all`) unblocks them. `status` and `check IP` show it too.
+- New settings: `block_usernames`, `usernames_url`, `usernames_allowlist`, `skip_local_users`, `ssh_log`.
+
+**Attach:** `ip-blocklist_1.8.0_all.deb`, `ip-blocklist_1.8.0_all.deb.sha256`, `ip-blocklist-firewall_1.8.0_all.deb`, `ip-blocklist-firewall_1.8.0_all.deb.sha256`.
 
 ## v1.7.1: Firewall agent: show blocked connections in status
 

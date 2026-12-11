@@ -19,11 +19,16 @@ Usage:
                                          show or edit the allowlist
   ipblocklist.py [-c CONFIG] users list|add NAME|remove NAME
                                          show or edit the watched SSH usernames
+  ipblocklist.py [-c CONFIG] usernames list [--all]
+                                         SSH usernames tried in failed logins
+  ipblocklist.py [-c CONFIG] usernames allow list|add NAME|remove NAME
+                                         usernames never published
   ipblocklist.py [-c CONFIG] proxy list|update-cloudflare
                                          show the trusted proxy ranges, or
                                          download Cloudflare's current ranges
   ipblocklist.py [-c CONFIG] export [-o FILE] [--no-header]
                                          write listed IPs to blocklist.txt
+                                         (and tried usernames to usernames.txt)
   ipblocklist.py [-c CONFIG] publish [--no-scan] [-v]
                                          scan, export, then commit and push the
                                          blocklist to its git repo
@@ -101,6 +106,20 @@ DEFAULTS = {
         # Add "# reason" after each IP, e.g. "1.2.3.4 # SSH failed login".
         "reasons": "yes",
     },
+    "usernames": {
+        # Keep the usernames tried in failed SSH logins and publish the ones
+        # tried from at least min_ips different IPs as a second list.
+        "enabled": "yes",
+        # Empty = usernames.txt next to [export] output.
+        "output": "",
+        "min_ips": "2",
+        # Names (or patterns like mike*) that are never published.
+        "allowlist": "/etc/ip-blocklist/usernames-allow.txt",
+        # Never publish the name of a login account on this server
+        # (UID 1000 and up), so the list can't give away real usernames.
+        "skip_local_users": "yes",
+        "title": "SSH usernames tried in failed logins",
+    },
     "git": {
         # The repo is the git clone that contains [export] output.
         "remote": "origin",
@@ -131,6 +150,17 @@ SSH_FAILURES = [
     # invalid user" lines are not counted, so this attempt is counted once.
     re.compile(r"^Invalid user .*? from (\S+)(?: port \d+)?"),
 ]
+
+# The username an sshd line is about, for the usernames list: (name, ip).
+SSH_USERNAME = [
+    re.compile(r"^Failed \S+ for (?:invalid user )?(.*?) from (\S+)(?: port \d+|$)"),
+    re.compile(r"^Invalid user (.*?) from (\S+)(?: port \d+|$)"),
+    re.compile(r"^(?:Connection closed by|Disconnected from|Connection reset by) "
+               r"(?:authenticating|invalid) user (.*?) (\S+) port \d+"),
+]
+# What may appear in the published usernames list. Anything else (spaces,
+# '@' as in email addresses, control characters) is kept out of it.
+PUBLISHABLE_USERNAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}\$?$")
 
 HTTP_LINE = re.compile(
     r'^(?:\S+ )?(\S+) \S+ \S+ \[[^\]]*\] "((?:[^"\\]|\\.)*)" (\d{3})(?: |$)'
@@ -191,6 +221,20 @@ def parse_watched_attempt(message, watch_users):
         return None
     ip = normalize_ip(m.group(2))
     return (ip, m.group(1)) if ip else None
+
+
+def parse_ssh_username(message):
+    """(username, ip) for an sshd line that names the user tried, else None."""
+    message = message.strip()
+    m = REPEATED.match(message)
+    if m:
+        message = m.group(2)
+    for pattern in SSH_USERNAME:
+        m = pattern.match(message)
+        if m:
+            ip = normalize_ip(m.group(2))
+            return (m.group(1), ip) if ip and m.group(1) else None
+    return None
 
 
 def parse_auth_log_line(line):
@@ -516,6 +560,17 @@ CREATE TABLE IF NOT EXISTS file_state (
     inode  INTEGER NOT NULL,
     offset INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS usernames (
+    name       TEXT PRIMARY KEY,              -- a username tried over SSH
+    attempts   INTEGER NOT NULL DEFAULT 0,    -- connections that tried it
+    first_seen TEXT NOT NULL,
+    last_seen  TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS username_ips (
+    name TEXT NOT NULL,
+    ip   TEXT NOT NULL,                       -- an IP that tried the name
+    PRIMARY KEY (name, ip)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS journal_state (
     name   TEXT PRIMARY KEY,
     cursor TEXT NOT NULL
@@ -605,6 +660,18 @@ def save_counts(conn, counts, now, threshold):
             (ip, ssh, http, first_seen, now, listed_at, watch, " ".join(users),
              format_statuses(statuses), make_reason(ssh, watch, users, statuses)))
 
+
+
+def save_usernames(conn, names, now):
+    """Add this run's tried usernames: {name: {"attempts": n, "ips": set()}}."""
+    for name, u in names.items():
+        conn.execute(
+            "INSERT INTO usernames (name, attempts, first_seen, last_seen) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET "
+            "attempts = attempts + excluded.attempts, last_seen = excluded.last_seen",
+            (name, u["attempts"], now, now))
+        conn.executemany("INSERT OR IGNORE INTO username_ips (name, ip) VALUES (?, ?)",
+                         ((name, ip) for ip in u["ips"]))
 
 
 def open_db(path):
@@ -731,6 +798,9 @@ class Scanner:
         self.watch_users = set(read_watch_users(cfg.get("ssh", "watch_users_file")))
         self.watch_hits = 0
         self.counted_pids = set()  # sshd processes already counted this run
+        self.record_usernames = cfg.getboolean("usernames", "enabled")
+        self.usernames = defaultdict(lambda: {"attempts": 0, "ips": set()})
+        self.username_conns = set()  # (pid, name, ip) already counted
         self.proxied = 0           # failures counted against the real client
         self.proxy_unknown = 0     # from a trusted proxy, client not in the log
 
@@ -739,6 +809,8 @@ class Scanner:
             print(msg)
 
     def ssh_message(self, message, pid):
+        if self.record_usernames:
+            self.username(message, pid)
         result = parse_ssh_message(message)
         if result:
             self.add(result, 0)
@@ -751,6 +823,24 @@ class Scanner:
             self.watch_hits += 1
             if pid:
                 self.counted_pids.add(pid)
+
+    def username(self, message, pid):
+        """Note the username an sshd line names, once per connection, unless
+        the IP is private or allowlisted."""
+        tried = parse_ssh_username(message)
+        if not tried:
+            return
+        name, ip = tried
+        if (self.ignore_private and not ip.is_global) or ip in self.allow:
+            return
+        if pid:
+            key = (pid, name, str(ip))
+            if key in self.username_conns:
+                return
+            self.username_conns.add(key)
+        u = self.usernames[name]
+        u["attempts"] += 1
+        u["ips"].add(str(ip))
 
     def ssh_line(self, line):
         parts = split_auth_log_line(line)
@@ -835,6 +925,7 @@ class Scanner:
         listed_before = count_listed(conn)
         with conn:  # one transaction: counts and read positions together
             save_counts(conn, self.counts, now, self.threshold)
+            save_usernames(conn, self.usernames, now)
             conn.executemany(
                 "INSERT OR REPLACE INTO file_state (path, inode, offset) VALUES (?, ?, ?)",
                 file_states)
@@ -854,6 +945,7 @@ class Scanner:
               + (f"Not counted: {self.proxy_unknown} from a trusted proxy that did not log "
                  "the client IP (see README: behind a proxy). " if self.proxy_unknown else "")
               + f"Newly listed: {listed_after - listed_before}. Total listed: {listed_after}."
+              + (f" Usernames tried: {len(self.usernames)}." if self.usernames else "")
               + (f" Removed {removed} allowlisted or trusted-proxy IPs from the database."
                  if removed else ""))
         return listed_after - listed_before
@@ -881,6 +973,9 @@ def remove_allowlisted(conn, allow):
     doomed = [(ip,) for (ip,) in conn.execute("SELECT ip FROM ips")
               if ipaddress.ip_address(ip) in allow]
     conn.executemany("DELETE FROM ips WHERE ip = ?", doomed)
+    gone = [(ip,) for (ip,) in conn.execute("SELECT DISTINCT ip FROM username_ips")
+            if ipaddress.ip_address(ip) in allow]
+    conn.executemany("DELETE FROM username_ips WHERE ip = ?", gone)
     return len(doomed)
 
 
@@ -940,6 +1035,93 @@ def export_blocklist(conn, path, allow=None, header=True, title="", reasons=True
             os.unlink(tmp)
         raise
     return True, len(ips)
+
+
+# ------------------------------------------------------------ usernames
+
+def usernames_output(cfg):
+    path = cfg.get("usernames", "output").strip()
+    if path:
+        return path
+    return os.path.join(os.path.dirname(cfg.get("export", "output")), "usernames.txt")
+
+
+def local_login_users():
+    """Login accounts of this machine (UID 1000 and up, not nobody)."""
+    try:
+        return {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
+    except OSError:
+        return set()
+
+
+def matches_any(name, patterns):
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def username_rows(conn):
+    """(name, attempts, ip count, first_seen, last_seen) for every name seen."""
+    return conn.execute(
+        "SELECT u.name, u.attempts, COUNT(i.ip), u.first_seen, u.last_seen "
+        "FROM usernames u LEFT JOIN username_ips i ON i.name = u.name "
+        "GROUP BY u.name ORDER BY u.name").fetchall()
+
+
+def username_status(name, ips, cfg, allowed=None, local=None):
+    """Why a name is or isn't published: 'listed' or the reason it is not."""
+    if allowed is None:
+        allowed = read_watch_users(cfg.get("usernames", "allowlist"))
+    if local is None:
+        local = local_login_users() if cfg.getboolean("usernames", "skip_local_users") else set()
+    if matches_any(name, allowed):
+        return "allowlisted"
+    if name in local:
+        return "local account"
+    if not PUBLISHABLE_USERNAME.match(name):
+        return "odd characters"
+    if ips < cfg.getint("usernames", "min_ips"):
+        return f"tried from {ips} IP{'' if ips == 1 else 's'}"
+    return "listed"
+
+
+def listed_usernames(conn, cfg):
+    allowed = read_watch_users(cfg.get("usernames", "allowlist"))
+    local = local_login_users() if cfg.getboolean("usernames", "skip_local_users") else set()
+    return sorted(name for name, _, ips, _, _ in username_rows(conn)
+                  if username_status(name, ips, cfg, allowed, local) == "listed")
+
+
+def export_usernames(conn, cfg, path, header=True):
+    """Write the published usernames to path, one per line, sorted. Like the
+    IP list, only rewritten when the names change. Returns (changed, count)."""
+    names = listed_usernames(conn, cfg)
+    if _read_body(path) == names and _has_header(path) == header:
+        return False, len(names)
+    lines = []
+    if header:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        min_ips = cfg.getint("usernames", "min_ips")
+        lines.append(f"# {cfg.get('usernames', 'title')}"
+                     f" (from {min_ips} or more different IPs)")
+        lines.append(f"# Entries: {len(names)}")
+        lines.append(f"# Updated: {now}")
+    lines.extend(names)
+    _write_list(path, lines)
+    return True, len(names)
+
+
+def _write_list(path, lines):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".blocklist-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 def ips_in_text(text):
@@ -1062,13 +1244,32 @@ def publish(conn, cfg, log=print):
         cfg.getboolean("export", "header"), cfg.get("export", "title"),
         cfg.getboolean("export", "reasons"))
     after = set(read_exported_ips(path) or [])
+    paths = [rel]
+    parts = [f"{count} IPs (+{len(after - before)} -{len(before - after)})"]
 
-    git("add", "--", rel)
+    if cfg.getboolean("usernames", "enabled"):
+        upath = os.path.abspath(usernames_output(cfg))
+        urel = os.path.relpath(upath, repo)
+        if urel.startswith(".."):
+            warn(f"{upath} is not inside the git clone {repo}; usernames not uploaded.")
+        else:
+            shown = (git("show", f"HEAD:{urel}", check=False)
+                     if has_commits or remote_exists else None)
+            ubefore = (set(ips_in_text(shown.stdout))
+                       if shown is not None and shown.returncode == 0 else set())
+            _, ucount = export_usernames(conn, cfg, upath,
+                                         cfg.getboolean("export", "header"))
+            uafter = set(read_exported_ips(upath) or [])
+            if uafter != ubefore:
+                parts.append(f"{ucount} usernames "
+                             f"(+{len(uafter - ubefore)} -{len(ubefore - uafter)})")
+            paths.append(urel)
+
+    git("add", "--", *paths)
     committed = False
-    if not git.ok("diff", "--cached", "--quiet", "--", rel):
-        added, removed = len(after - before), len(before - after)
-        msg = f"Update blocklist: {count} IPs (+{added} -{removed})"
-        git("commit", "--quiet", "-m", msg, "--", rel)
+    if not git.ok("diff", "--cached", "--quiet", "--", *paths):
+        msg = "Update blocklist: " + ", ".join(parts)
+        git("commit", "--quiet", "-m", msg, "--", *paths)
         committed = True
         log(msg)
 
@@ -1175,6 +1376,15 @@ def main(argv=None):
     q.add_argument("names", nargs="+")
     q = users.add_parser("remove", help="stop watching a username")
     q.add_argument("names", nargs="+")
+    p = sub.add_parser("usernames", help="SSH usernames tried in failed logins, and "
+                       "the usernames allowlist")
+    un = p.add_subparsers(dest="action", required=True)
+    q = un.add_parser("list", help="the usernames that are published")
+    q.add_argument("-a", "--all", action="store_true",
+                   help="every username tried, with counts and whether it is published")
+    q = un.add_parser("allow", help="usernames never published: allow list|add|remove")
+    q.add_argument("allow_action", choices=["list", "add", "remove"])
+    q.add_argument("names", nargs="*", help="usernames, or patterns like mike*")
     p = sub.add_parser("proxy", help="show the trusted proxies, or update Cloudflare's ranges")
     proxy = p.add_subparsers(dest="action", required=True)
     proxy.add_parser("list", help="show the trusted proxy ranges")
@@ -1194,6 +1404,9 @@ def main(argv=None):
     cfg = load_config(args.config)
     if args.cmd == "users":
         return users_command(args, cfg.get("ssh", "watch_users_file"))
+    if args.cmd == "usernames" and args.action == "allow":
+        # Also root's file.
+        return username_allow_command(args, cfg.get("usernames", "allowlist"))
     if args.cmd == "allow":
         # The allowlist is root's file: edit it before giving up root.
         rc = allow_command(args, cfg.get("general", "allowlist"))
@@ -1300,6 +1513,64 @@ def users_command(args, path):
     return rc
 
 
+def username_allow_command(args, path):
+    if args.allow_action == "list":
+        names = read_watch_users(path)
+        if not names:
+            print(f"No usernames are on the usernames allowlist ({path}).")
+        for n in names:
+            print(n)
+        return 0
+    if not args.names:
+        print(f"error: give one or more usernames to {args.allow_action}", file=sys.stderr)
+        return 2
+    rc = 0
+    try:
+        for name in args.names:
+            if args.allow_action == "add":
+                if watch_users_add(path, name):
+                    print(f"{name} will never be published.")
+                else:
+                    print(f"{name} is already on the usernames allowlist.")
+            elif watch_users_remove(path, name):
+                print(f"Took {name} off the usernames allowlist.")
+            else:
+                print(f"{name} is not on the usernames allowlist.")
+                rc = 1
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except PermissionError:
+        print(f"error: cannot write {path}. Run the command with sudo.", file=sys.stderr)
+        return 1
+    if args.allow_action == "add" and rc == 0:
+        print("The next upload leaves it out of the public usernames list.")
+    return rc
+
+
+def print_usernames(conn, cfg, show_all):
+    if not cfg.getboolean("usernames", "enabled"):
+        print("Usernames are not recorded ([usernames] enabled = no).")
+        return
+    rows = username_rows(conn)
+    allowed = read_watch_users(cfg.get("usernames", "allowlist"))
+    local = local_login_users() if cfg.getboolean("usernames", "skip_local_users") else set()
+    status = {r[0]: username_status(r[0], r[2], cfg, allowed, local) for r in rows}
+    if not show_all:
+        for name, *_ in rows:
+            if status[name] == "listed":
+                print(name)
+        return
+    width = max([len(r[0]) for r in rows] + [8])
+    print(f"{'USERNAME':<{width}}  {'TRIES':>6}  {'IPS':>5}  {'LAST SEEN':<20}  PUBLISHED")
+    for name, attempts, ips, _, last_seen in rows:
+        st = status[name]
+        shown = "yes" if st == "listed" else f"no ({st})"
+        print(f"{name:<{width}}  {attempts:>6}  {ips:>5}  {last_seen:<20}  {shown}")
+    print(f"{len(rows)} usernames tried, {sum(1 for v in status.values() if v == 'listed')} "
+          f"published (tried from {cfg.getint('usernames', 'min_ips')} or more IPs).")
+
+
 def print_all_ips(conn):
     rows = conn.execute(
         "SELECT ip, ssh_failures, http_failures, listed_at, last_seen, reason FROM ips").fetchall()
@@ -1336,6 +1607,8 @@ def run_command(args, cfg, db_path, conn):
                 except GitError as e:
                     print(f"error: {e}", file=sys.stderr)
                     return 1
+    elif args.cmd == "usernames":
+        print_usernames(conn, cfg, args.all)
     elif args.cmd == "list" and args.all:
         print_all_ips(conn)
     elif args.cmd == "list":
@@ -1355,6 +1628,10 @@ def run_command(args, cfg, db_path, conn):
             header, cfg.get("export", "title"),
             cfg.getboolean("export", "reasons") and not args.no_reasons)
         print(f"{'Wrote' if changed else 'Unchanged:'} {path} ({count} IPs)")
+        if cfg.getboolean("usernames", "enabled") and not args.output:
+            upath = usernames_output(cfg)
+            changed, count = export_usernames(conn, cfg, upath, header)
+            print(f"{'Wrote' if changed else 'Unchanged:'} {upath} ({count} usernames)")
     elif args.cmd == "show":
         ip = normalize_ip(args.ip)
         if not ip:
@@ -1383,6 +1660,9 @@ def run_command(args, cfg, db_path, conn):
         print(f"IPs seen: {total}\nListed: {count_listed(conn)}\n"
               f"SSH failures: {ssh}\nHTTP failures: {http}\n"
               f"Threshold: {cfg.getint('general', 'threshold')}")
+        if cfg.getboolean("usernames", "enabled"):
+            print(f"Usernames tried: {conn.execute('SELECT COUNT(*) FROM usernames').fetchone()[0]}\n"
+                  f"Usernames published: {len(listed_usernames(conn, cfg))}")
     return 0
 
 

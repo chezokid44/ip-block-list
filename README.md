@@ -10,6 +10,10 @@ firewall.
 **Raw URL for scripts:**
 `https://raw.githubusercontent.com/chezokid44/ip-block-list/main/blocklist/blocklist.txt`
 
+**SSH usernames attackers try:** [`blocklist/usernames.txt`](blocklist/usernames.txt)
+(raw: `https://raw.githubusercontent.com/chezokid44/ip-block-list/main/blocklist/usernames.txt`).
+See [Usernames list](#usernames-list).
+
 ## What gets listed
 
 - An IP is listed after **3 failures** in total, counting failed SSH logins and HTTP 404 responses together.
@@ -38,6 +42,28 @@ firewall.
 - No IP appears twice.
 - The file only changes when the list changes, including when an IP gets a new kind of reason, so its git history is a record of what was added and when.
 
+## Usernames list
+
+[`blocklist/usernames.txt`](blocklist/usernames.txt) lists the usernames
+that attackers tried in failed SSH logins, such as `admin`, `oracle` or
+`ubuntu`:
+
+```
+# SSH usernames tried in failed logins (from 2 or more different IPs)
+# Entries: 2
+# Updated: 2026-12-11 22:00:00 UTC
+admin
+oracle
+```
+
+- A name is listed once it has been tried from **2 or more different IPs**, so one person mistyping their own name doesn't put it on the list.
+- The real login accounts of the server that makes the list are never published, and nor is any name on its usernames allowlist.
+- Only plain names are listed (letters, digits, `.`, `_`, `-`, up to 32 characters). Odd strings and email addresses are left out.
+- The file is sorted, has no duplicates and only changes when the names change.
+
+The [firewall agent](firewall/README.md) uses it to block an IP the moment
+it tries one of these names on your server.
+
 ## Using the list
 
 ### Easiest: install the firewall agent
@@ -53,7 +79,9 @@ It downloads the list every hour, blocks new IPs as they are added, keeps
 the blocks across reboots, and never blocks your allowlist or private
 addresses. You can block listed IPs from everything, or only from SSH, only
 from websites, or both (`sudo ip-blocklist-firewall block ssh`), and change
-any setting with `sudo ip-blocklist-firewall config set`. To check it's working, run
+any setting with `sudo ip-blocklist-firewall config set`. It also blocks an
+IP as soon as it tries a username from the [usernames list](#usernames-list)
+over SSH (`sudo ip-blocklist-firewall usernames`). To check it's working, run
 `sudo ip-blocklist-firewall status`, and `sudo ip-blocklist-firewall log` to
 see what it has blocked. See [firewall/README.md](firewall/README.md).
 
@@ -176,7 +204,7 @@ To turn on the daily upload:
 After that, the timers run on their own:
 
 - **Scan:** 5 minutes after boot, then every hour.
-- **Upload:** once a day, it scans, exports and pushes `blocklist/blocklist.txt` to this repo.
+- **Upload:** once a day, it scans, exports and pushes `blocklist/blocklist.txt` and `blocklist/usernames.txt` to this repo.
 - **After a reboot:** runs missed while the machine was off happen as soon as it is back up.
 
 Check on them with `systemctl list-timers 'ip-blocklist-*'`. See
@@ -220,6 +248,11 @@ ip-blocklist allow remove 203.0.113.7
 ip-blocklist users list         # show watched SSH usernames
 ip-blocklist users add root admin
 ip-blocklist users remove admin
+ip-blocklist usernames list     # usernames that are published
+ip-blocklist usernames list --all   # every username tried, and why one isn't published
+ip-blocklist usernames allow add mike "mike*"   # never publish these
+ip-blocklist usernames allow list
+ip-blocklist usernames allow remove mike
 ip-blocklist proxy list         # show the trusted proxy ranges
 ip-blocklist proxy update-cloudflare   # download Cloudflare's current ranges
 ```
@@ -243,6 +276,9 @@ most likely to change are:
 | `[export] output` | `/var/lib/ip-blocklist/repo/blocklist/blocklist.txt` | Where the list is written; must be inside the git clone for `publish` |
 | `[proxy] trusted_proxies` | (none) | Proxies/tunnels in front of the web server; see [below](#behind-cloudflare-a-proxy-or-a-tunnel) |
 | `[proxy] cloudflare` | `no` | `yes` trusts Cloudflare's IP ranges and `CF-Connecting-IP` |
+| `[usernames] enabled` | `yes` | Keep the usernames tried and publish `usernames.txt` |
+| `[usernames] min_ips` | `2` | Different IPs that must try a name before it is published |
+| `[usernames] skip_local_users` | `yes` | Never publish a login account of this server (UID 1000 and up) |
 | `[git] ssh_key` | (none) | Deploy key used to push |
 
 ### Allowlist
@@ -286,6 +322,43 @@ watch a name you log in with yourself unless your own IPs are on the
 allowlist.
 
 The names are kept in `/etc/ip-blocklist/watch-users.txt`.
+
+### Usernames tried
+
+Every username tried in a failed SSH login is kept in the database: the
+names in `Failed password for ...`, `Invalid user ...` and `Connection
+closed by authenticating user ... [preauth]` lines. Each connection counts
+once, and attempts from allowlisted or private IPs are not kept. The daily
+upload publishes the names tried from 2 or more different IPs as
+`blocklist/usernames.txt`, next to the blocklist.
+
+```sh
+sudo ip-blocklist usernames list --all
+```
+
+```
+USERNAME   TRIES    IPS  LAST SEEN             PUBLISHED
+admin         41     17  2026-12-11T21:00:02Z  yes
+mike           2      1  2026-12-11T09:14:40Z  no (local account)
+test           1      1  2026-12-11T20:13:09Z  no (tried from 1 IP)
+```
+
+Names are never published if they are:
+
+- a login account of this server (UID 1000 and up), so the list can't give away your real usernames. Turn this off with `[usernames] skip_local_users = no`.
+- on the usernames allowlist. Add names you don't want public, such as ones you use on other servers. Patterns like `mike*` work:
+
+  ```sh
+  sudo ip-blocklist usernames allow add mike "mike*"
+  sudo ip-blocklist usernames allow list
+  sudo ip-blocklist usernames allow remove mike
+  ```
+
+  The names are kept in `/etc/ip-blocklist/usernames-allow.txt`.
+
+Watched usernames (above) are separate: they decide which attempts count
+toward listing an IP. The usernames list is only about which names get
+tried.
 
 ### Behind Cloudflare, a proxy or a tunnel
 
@@ -424,16 +497,18 @@ it. Attach both files to the GitHub release with the matching tag, so that
 ## Repository layout
 
 ```
-blocklist/blocklist.txt   the published list (updated daily by the bot)
-ipblocklist.py            the scanner (single file, standard library only)
-config.example.ini        example configuration
-allowlist.example.txt     example allowlist
-watch-users.example.txt   example watched SSH usernames
-systemd/                  service and timer units, plus manual setup steps
-packaging/                .deb build script, maintainer scripts, setup and update commands
-tests/                    unit tests
-RELEASES.md               what changed in each release
-LICENSE                   MIT license
+blocklist/blocklist.txt      the published list (updated daily by the bot)
+blocklist/usernames.txt      SSH usernames attackers tried (updated daily by the bot)
+ipblocklist.py               the scanner (single file, standard library only)
+config.example.ini           example configuration
+allowlist.example.txt        example allowlist
+watch-users.example.txt      example watched SSH usernames
+usernames-allow.example.txt  example usernames never published
+systemd/                     service and timer units, plus manual setup steps
+packaging/                   .deb build script, maintainer scripts, setup and update commands
+tests/                       unit tests
+RELEASES.md                  what changed in each release
+LICENSE                      MIT license
 ```
 
 ## License
