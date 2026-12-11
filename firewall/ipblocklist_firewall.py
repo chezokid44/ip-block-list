@@ -975,25 +975,94 @@ def cmd_status(cfg, args):
     print(f"Packets dropped:  {'unknown' if dropped is None else dropped}"
           " (since the rules were loaded or the machine started)")
     print(f"Activity log:     {cfg.log_file or 'off'}   (ip-blocklist-firewall log)")
+    if cfg.log_drops and dropped and os.geteuid() == 0:
+        recent = read_kernel_drops(5)
+        print("\nLatest blocked connections (all: ip-blocklist-firewall log --drops):")
+        if recent:
+            reasons = parse_reasons(read_cache(cfg))
+            for line in recent:
+                print("  " + format_drop(line, reasons))
+        else:
+            print("  none in the kernel log; run `log --drops` to see why")
     return 0
 
 
 def read_kernel_drops(limit):
-    """Recent dropped-packet lines from the kernel log, oldest first."""
+    """Recent dropped-packet lines from the kernel log, oldest first. Tries
+    the journal, then the syslog files, then the kernel's own buffer."""
+    tag = LOG_PREFIX.strip()
     if have("journalctl"):
-        r = run(["journalctl", "-k", "--no-pager", "-o", "short-iso", "-q",
-                 "-g", LOG_PREFIX.strip(), "-n", str(limit)], check=False)
-        if r.returncode == 0:
-            return [l for l in r.stdout.splitlines() if LOG_PREFIX.strip() in l]
-    lines = []
-    for path in ("/var/log/kern.log", "/var/log/syslog"):
+        base = ["journalctl", "-k", "--no-pager", "-o", "short-iso", "-q"]
+        r = run(base + ["-g", tag, "-n", str(limit)], check=False)
+        if r.returncode != 0 or not r.stdout.strip():
+            # Some journalctl builds have no -g; filter here instead.
+            r = run(base + ["-n", "20000"], check=False)
+        lines = [l for l in r.stdout.splitlines() if tag in l]
+        if lines:
+            return lines[-limit:]
+    for path in ("/var/log/kern.log", "/var/log/syslog", "/var/log/messages"):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                lines = [l.rstrip("\n") for l in f if LOG_PREFIX.strip() in l]
-            break
+                lines = [l.rstrip("\n") for l in f if tag in l]
         except OSError:
             continue
-    return lines[-limit:]
+        if lines:
+            return lines[-limit:]
+    if have("dmesg"):
+        r = run(["dmesg", "--time-format", "iso"], check=False)
+        lines = [l for l in r.stdout.splitlines() if tag in l]
+        if lines:
+            return lines[-limit:]
+    return []
+
+
+def in_container():
+    if have("systemd-detect-virt"):
+        return run(["systemd-detect-virt", "--container", "-q"], check=False).returncode == 0
+    return os.path.exists("/run/.containerenv") or os.path.exists("/.dockerenv")
+
+
+def rules_have_logging(backend):
+    """True/False if we can tell whether the loaded rules write to the log."""
+    if isinstance(backend, Nftables):
+        r = run(["nft", "list", "table", "inet", NFT_TABLE], check=False)
+        return None if r.returncode != 0 else LOG_PREFIX.strip() in r.stdout
+    tools = [("iptables", "INPUT"), ("iptables", IPT_DROP_CHAIN)]
+    for tool, chain in tools:
+        r = run([tool, "-w", "-S", chain], check=False)
+        if r.returncode == 0 and LOG_PREFIX.strip() in r.stdout:
+            return True
+    return False
+
+
+def explain_no_drops(cfg):
+    """Why `log --drops` found nothing, as lines to print."""
+    out = []
+    if os.geteuid() != 0:
+        return ["Run it with sudo: the kernel log can only be read by root "
+                "(or the adm / systemd-journal groups)."]
+    try:
+        backend = pick_backend(cfg)
+        dropped = backend.dropped()
+        logging_on = rules_have_logging(backend)
+    except Error as e:
+        return [f"Can't check the firewall: {e}"]
+    if not dropped:
+        return ["Nothing has been dropped yet, so there is nothing to show."]
+    out.append(f"The firewall has dropped {dropped} packets, but none of them are in the kernel log.")
+    if logging_on is False:
+        out.append("The loaded rules don't log. Run: sudo ip-blocklist-firewall sync")
+    elif in_container():
+        out.append("This machine is a container (LXC, Proxmox CT, Docker ...). Linux doesn't "
+                   "pass firewall log messages from containers to the log by default. "
+                   "On the HOST, run:\n"
+                   "  sysctl -w net.netfilter.nf_log_all_netns=1\n"
+                   "  echo net.netfilter.nf_log_all_netns=1 > /etc/sysctl.d/90-nf-log.conf")
+    else:
+        out.append("The kernel may not have a log backend loaded. Try: "
+                   "sudo modprobe nf_log_syslog   (on older kernels: nf_log_ipv4 nf_log_ipv6)")
+    out.append("`status` shows the full count either way.")
+    return out
 
 
 def format_drop(line, reasons):
@@ -1016,8 +1085,9 @@ def cmd_log(cfg, args):
             return 0
         lines = read_kernel_drops(args.lines)
         if not lines:
-            print("No dropped packets logged yet." + (
-                "" if os.geteuid() == 0 else " (Run with sudo to read the kernel log.)"))
+            print("No dropped packets found in the kernel log.")
+            for line in explain_no_drops(cfg):
+                print(line)
             return 0
         reasons = parse_reasons(read_cache(cfg))
         for line in lines:
@@ -1035,6 +1105,8 @@ def cmd_log(cfg, args):
     with open(cfg.log_file, encoding="utf-8", errors="replace") as f:
         lines = f.readlines()[-args.lines:]
     sys.stdout.write("".join(lines))
+    print(f"\n(IPs blocked and unblocked. For the connections that were blocked, run: "
+          f"sudo {PACKAGE} log --drops)")
     return 0
 
 
