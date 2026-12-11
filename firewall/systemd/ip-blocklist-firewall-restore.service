@@ -1,0 +1,28 @@
+[Unit]
+Description=IP blocklist firewall: load the last list at boot
+Documentation=https://github.com/chezokid44/ip-block-list
+# Firewall sets are lost on reboot. Put the blocklist back from the copy on
+# disk before the network comes up, without waiting for a download.
+DefaultDependencies=no
+After=local-fs.target nftables.service netfilter-persistent.service
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/lib/ip-blocklist-firewall/ipblocklist_firewall.py -c /etc/ip-blocklist-firewall/config.ini restore
+StateDirectory=ip-blocklist-firewall
+StateDirectoryMode=0755
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

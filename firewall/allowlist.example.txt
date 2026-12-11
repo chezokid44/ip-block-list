@@ -1,0 +1,6 @@
+# IPs and ranges this machine never blocks, even if they are on the list.
+# One per line, IP or CIDR; '#' starts a comment. Put your own home or office
+# IP here so you can't lock yourself out. Private addresses (192.168.x.x,
+# 10.x.x.x, ...) are never blocked anyway.
+# 203.0.113.7
+# 198.51.100.0/24

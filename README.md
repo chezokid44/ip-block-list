@@ -40,6 +40,23 @@ firewall.
 
 ## Using the list
 
+### Easiest: install the firewall agent
+
+On a Debian or Ubuntu server, install `ip-blocklist-firewall` from the
+[latest release](https://github.com/chezokid44/ip-block-list/releases/latest):
+
+```sh
+sudo apt install ./ip-blocklist-firewall_X.Y.Z_all.deb
+```
+
+It downloads the list every hour, blocks new IPs as they are added, keeps
+the blocks across reboots, and never blocks your allowlist or private
+addresses. You can block listed IPs from everything, or only from SSH, only
+from websites, or both (`block = all | ssh | web | both` in
+`/etc/ip-blocklist-firewall/config.ini`). See [firewall/README.md](firewall/README.md).
+
+To set up the firewall by hand instead, use one of the examples below.
+
 All the examples below download the list, strip the `#` comments, and load
 the IPs into a firewall set. Run them as root. To keep the list current, run
 the same commands from a daily cron job.
