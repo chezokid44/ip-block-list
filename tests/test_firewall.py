@@ -888,6 +888,31 @@ class TestUsernames(Base):
         code, out, _ = self.run_main("-c", cfg, "status")
         self.assertIn("NOT ACTIVE: block = web", out)
 
+    def test_sync_starts_stopped_watcher(self):
+        states = iter(["inactive", "active"])
+        cfg = self.config()
+        with mock.patch.object(fw, "watcher_state", side_effect=lambda: next(states)), \
+                mock.patch.object(fw, "run", return_value=fw.subprocess.CompletedProcess(
+                    [], 0, "", "")) as run:
+            code, out, err = self.run_main("-c", cfg, "sync")
+        self.assertEqual(code, 0, err)
+        run.assert_called_once_with(["systemctl", "enable", "--now", fw.WATCH_SERVICE],
+                                    check=False)
+        self.assertIn("was inactive; started it", self.read_log())
+
+    def test_watcher_left_alone_when_not_needed(self):
+        for extra, on in (("block = web\n", True), ("", False)):
+            c = fw.Config(self.config(extra))
+            c.block_usernames = on
+            with mock.patch.object(fw, "watcher_state", return_value="inactive"), \
+                    mock.patch.object(fw, "run") as run:
+                self.assertIsNone(fw.ensure_watcher(c))
+                self.assertNotIn("PROBLEM", fw.usernames_summary(c))
+            run.assert_not_called()
+        c = fw.Config(self.config())
+        with mock.patch.object(fw, "watcher_state", return_value="inactive"):
+            self.assertIn("sudo systemctl enable --now", fw.usernames_summary(c))
+
     def test_follow_file_across_rotation(self):
         path = os.path.join(self.dir, "auth.log")
         self.write(path, "old line\n")

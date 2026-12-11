@@ -17,7 +17,8 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 
 | Version | Step | Commit |
 |---------|------|--------|
-| v1.8.0 | SSH usernames list and blocking IPs that try them | merge of this PR |
+| v1.8.1 | Firewall agent: start the usernames service if it is not running | merge of this PR |
+| v1.8.0 | SSH usernames list and blocking IPs that try them | `2c0298d` (merge of PR #7) |
 | v1.7.1 | Firewall agent: show blocked connections in status | `01df56a` (merge of PR #6) |
 | v1.7.0 | Firewall agent: change settings from the command line | `826acc1` (merge of PR #5) |
 | v1.6.0 | Firewall agent: activity log and health check | `b760fa2` (merge of PR #4) |
@@ -32,6 +33,15 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.8.1: Firewall agent: start the usernames service if it is not running
+
+- Each sync now checks the `ip-blocklist-firewall-usernames` service, and starts and enables it when username blocking is on but the service is not running (for example after an upgrade that left it stopped). The activity log says when it did.
+- When the service is not running, `status` now gives the command to start it and to see why it stopped, and `sudo ip-blocklist-firewall usernames` shows its last log lines.
+- With `block = web`, username blocking is off by design, so `status` no longer reports the stopped service as a problem.
+- The scanner (`ip-blocklist`) is unchanged apart from the version number.
+
+**Attach:** `ip-blocklist_1.8.1_all.deb`, `ip-blocklist_1.8.1_all.deb.sha256`, `ip-blocklist-firewall_1.8.1_all.deb`, `ip-blocklist-firewall_1.8.1_all.deb.sha256`.
 
 ## v1.8.0: SSH usernames list and blocking IPs that try them
 
