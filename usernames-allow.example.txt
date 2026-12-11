@@ -1,0 +1,7 @@
+# SSH usernames that are never put on the public usernames list.
+# One per line; patterns like mike* work; '#' starts a comment.
+# Manage with: sudo ip-blocklist usernames allow add NAME
+# Login accounts of this server (UID 1000 and up) are never published
+# anyway (skip_local_users = yes). Add any other name you don't want public,
+# such as an old account or a name you use on other servers.
+# deploy

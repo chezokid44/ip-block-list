@@ -112,6 +112,8 @@ class ScanTests(unittest.TestCase):
                 [http]
                 log_files = {self.d}/*access.log
                 statuses = {settings['statuses']}
+                [usernames]
+                allowlist = {self.d}/usernames-allow.txt
                 """))
 
     def append(self, path, text):
@@ -807,7 +809,7 @@ class PublishTests(ScanTests):
         self.assertEqual(len(self.remote_log()), 1)
         self.append(self.auth, self.ssh_fail("45.1.1.2", 3) + self.ssh_fail("45.1.1.3", 3))
         self.publish()
-        self.assertEqual(self.remote_log()[0], "Update blocklist: 3 IPs (+2 -0)")
+        self.assertEqual(self.remote_log()[0], "Update blocklist: 3 IPs (+2 -0), 1 usernames (+1 -0)")
         self.assertEqual(self.remote_file(), ["45.1.1.1", "45.1.1.2", "45.1.1.3"])
 
     def test_no_scan_flag(self):
@@ -830,7 +832,7 @@ class PublishTests(ScanTests):
         rc, out = self.publish()
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.remote_log()[:2],
-                         ["Update blocklist: 2 IPs (+1 -0)", "Add README"])
+                         ["Update blocklist: 2 IPs (+1 -0), 1 usernames (+1 -0)", "Add README"])
         self.assertTrue(os.path.exists(os.path.join(self.clone, "README.md")))
 
     def test_failed_push_is_retried_next_run(self):
@@ -853,7 +855,7 @@ class PublishTests(ScanTests):
         with open(self.allow, "w") as f:
             f.write("45.9.9.9\n")
         self.publish()
-        self.assertEqual(self.remote_log()[0], "Update blocklist: 1 IPs (+0 -1)")
+        self.assertEqual(self.remote_log()[0], "Update blocklist: 1 IPs (+0 -1), 0 usernames (+0 -1)")
         self.assertEqual(self.remote_file(), ["45.1.1.1"])
 
     def test_not_a_git_clone(self):
@@ -874,6 +876,117 @@ class PublishTests(ScanTests):
 
 for _name in [n for n in vars(ScanTests) if n.startswith("test_")]:
     setattr(PublishTests, _name, None)
+
+
+class UsernameTests(ScanTests):
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = ib.main(["-c", self.conf, *argv])
+        return rc, out.getvalue()
+
+    def fail(self, user, ip, pid, invalid=False):
+        if invalid:
+            return (f"Dec  8 10:00:00 web sshd[{pid}]: Invalid user {user} from {ip} port 1\n"
+                    f"Dec  8 10:00:00 web sshd[{pid}]: Failed password for invalid user "
+                    f"{user} from {ip} port 1 ssh2\n")
+        return f"Dec  8 10:00:00 web sshd[{pid}]: Failed password for {user} from {ip} port 1 ssh2\n"
+
+    def published(self):
+        return self.run_cli("usernames", "list")[1].split()
+
+    def test_parse_ssh_username(self):
+        p = lambda m: (lambda r: (r[0], str(r[1])) if r else None)(ib.parse_ssh_username(m))
+        self.assertEqual(p("Failed password for root from 45.1.1.1 port 22 ssh2"), ("root", "45.1.1.1"))
+        self.assertEqual(p("Failed password for invalid user admin from 45.1.1.1 port 22 ssh2"),
+                         ("admin", "45.1.1.1"))
+        self.assertEqual(p("Invalid user oracle from 45.1.1.1 port 22"), ("oracle", "45.1.1.1"))
+        self.assertEqual(p("Invalid user oracle from 45.1.1.1"), ("oracle", "45.1.1.1"))
+        self.assertEqual(p("Connection closed by authenticating user git 45.1.1.1 port 22 [preauth]"),
+                         ("git", "45.1.1.1"))
+        self.assertEqual(p("Disconnected from invalid user pi 45.1.1.1 port 22 [preauth]"),
+                         ("pi", "45.1.1.1"))
+        self.assertEqual(p("message repeated 3 times: [ Failed password for root from 45.1.1.1 port 22 ssh2]"),
+                         ("root", "45.1.1.1"))
+        self.assertEqual(p("Invalid user a b from 45.1.1.1 port 22"), ("a b", "45.1.1.1"))
+        self.assertIsNone(p("Invalid user  from 45.1.1.1 port 22"))
+        self.assertIsNone(p("Accepted publickey for mike from 45.1.1.1 port 22 ssh2"))
+        self.assertIsNone(p("Connection closed by 45.1.1.1 port 22 [preauth]"))
+
+    def test_published_from_min_ips(self):
+        self.append(self.auth, self.fail("admin", "45.1.1.1", 1, True)
+                    + self.fail("admin", "45.1.1.2", 2, True)
+                    + self.fail("root", "45.1.1.1", 3) + self.fail("root", "45.1.1.1", 4))
+        self.scan()
+        self.assertEqual(self.published(), ["admin"])  # root: one IP only
+        rc, out = self.run_cli("usernames", "list", "--all")
+        self.assertIn("no (tried from 1 IP)", out)
+        lines = {l.split()[0]: l.split() for l in out.splitlines()[1:-1]}
+        self.assertEqual(lines["admin"][1:3], ["2", "2"])  # once per connection
+        self.assertEqual(lines["root"][1:3], ["2", "1"])
+
+    def test_private_and_allowlisted_ips_not_recorded(self):
+        with open(self.allow, "w") as f:
+            f.write("45.9.9.9\n")
+        self.write_config(ignore_private="yes")
+        self.append(self.auth, self.fail("mike", "45.9.9.9", 1) + self.fail("mike", "192.168.1.5", 2))
+        self.scan()
+        self.assertNotIn("mike", self.run_cli("usernames", "list", "--all")[1])
+
+    def test_allowlist_patterns_local_users_and_odd_names(self):
+        text = ""
+        for i, name in enumerate(["admin", "mike", "mike2", "bob", "a@b.com", "x y"]):
+            text += self.fail(name, "45.1.1.1", 10 + i, True) + self.fail(name, "45.1.1.2", 20 + i, True)
+        self.append(self.auth, text)
+        self.scan()
+        rc, out = self.run_cli("usernames", "allow", "add", "mike*")
+        self.assertEqual(rc, 0, out)
+        orig = ib.local_login_users
+        ib.local_login_users = lambda: {"bob"}
+        try:
+            self.assertEqual(self.published(), ["admin"])
+            out = self.run_cli("usernames", "list", "--all")[1]
+        finally:
+            ib.local_login_users = orig
+        self.assertIn("no (allowlisted)", out)
+        self.assertIn("no (local account)", out)
+        self.assertIn("no (odd characters)", out)
+        self.assertEqual(self.run_cli("usernames", "allow", "list")[1].split(), ["mike*"])
+        rc, out = self.run_cli("usernames", "allow", "remove", "mike*")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_cli("usernames", "allow", "remove", "nobody-here")
+        self.assertEqual(rc, 1)
+
+    def test_export_writes_usernames_file(self):
+        out_path = os.path.join(self.d, "out", "blocklist.txt")
+        with open(self.conf, "a") as f:
+            f.write(f"[export]\noutput = {out_path}\n")
+        self.append(self.auth, self.fail("admin", "45.1.1.1", 1, True)
+                    + self.fail("admin", "45.1.1.2", 2, True))
+        self.scan()
+        rc, out = self.run_cli("export")
+        self.assertIn("(1 usernames)", out)
+        upath = os.path.join(self.d, "out", "usernames.txt")
+        with open(upath) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("# SSH usernames tried in failed logins (from 2 or more"))
+        self.assertEqual(ib.ips_in_text(text), ["admin"])
+        mtime = os.stat(upath).st_mtime_ns
+        rc, out = self.run_cli("export")
+        self.assertIn("Unchanged:", out.splitlines()[1])
+        self.assertEqual(os.stat(upath).st_mtime_ns, mtime)
+
+    def test_disabled(self):
+        with open(self.conf, "a") as f:
+            f.write("enabled = no\n")  # appended to [usernames]
+        self.append(self.auth, self.fail("admin", "45.1.1.1", 1, True)
+                    + self.fail("admin", "45.1.1.2", 2, True))
+        self.scan()
+        self.assertIn("not recorded", self.run_cli("usernames", "list")[1])
+
+
+for _name in [n for n in vars(ScanTests) if n.startswith("test_")]:
+    setattr(UsernameTests, _name, None)
 
 
 if __name__ == "__main__":

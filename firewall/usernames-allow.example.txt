@@ -1,0 +1,7 @@
+# SSH usernames that never get an IP blocked, even if they are on the
+# usernames list. One per line; patterns like mike* work; '#' starts a comment.
+# Manage with: sudo ip-blocklist-firewall usernames allow add NAME
+# Login accounts of this machine (UID 1000 and up) are never blocked for
+# anyway (skip_local_users = yes). Add root here if you log in as root with
+# a password from changing IPs.
+# deploy

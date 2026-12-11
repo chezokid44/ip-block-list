@@ -1,0 +1,32 @@
+[Unit]
+Description=IP blocklist firewall: block IPs that try a listed SSH username
+Documentation=https://github.com/chezokid44/ip-block-list
+# Follows sshd's log (the journal, or /var/log/auth.log) and blocks an IP as
+# soon as it tries a username on the usernames list. Turn off with:
+#   sudo ip-blocklist-firewall config set block_usernames no
+After=network.target systemd-journald.service nftables.service netfilter-persistent.service ip-blocklist-firewall-restore.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/ip-blocklist-firewall/ipblocklist_firewall.py -c /etc/ip-blocklist-firewall/config.ini watch
+Restart=on-failure
+RestartSec=10
+StateDirectory=ip-blocklist-firewall
+StateDirectoryMode=0755
+Nice=5
+# Runs as root (changing the firewall needs it), with only what it needs.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

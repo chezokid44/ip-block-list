@@ -6,6 +6,14 @@ if [ "$1" = configure ]; then
         systemctl daemon-reload
         systemctl enable ip-blocklist-firewall-restore.service >/dev/null 2>&1 || true
         systemctl enable --now ip-blocklist-firewall.timer >/dev/null 2>&1 || true
+        # Username blocking (exits straight away if block_usernames = no).
+        if /usr/bin/python3 /usr/lib/ip-blocklist-firewall/ipblocklist_firewall.py \
+                config get block_usernames 2>/dev/null | grep -qiE '^(no|false|off|0)$'; then
+            systemctl disable --now ip-blocklist-firewall-usernames.service >/dev/null 2>&1 || true
+        else
+            systemctl enable ip-blocklist-firewall-usernames.service >/dev/null 2>&1 || true
+            systemctl restart ip-blocklist-firewall-usernames.service >/dev/null 2>&1 || true
+        fi
         # First sync now, in the background, so install doesn't wait on it.
         systemctl start --no-block ip-blocklist-firewall.service >/dev/null 2>&1 || true
     fi
@@ -19,6 +27,7 @@ every hour, and blocks the listed IPs on all ports.
   What was blocked:    sudo ip-blocklist-firewall log
   Block SSH/web only:  sudo ip-blocklist-firewall block ssh   (or web, both, all)
   Never block an IP:   sudo ip-blocklist-firewall allow add YOUR.IP
+  SSH usernames:       sudo ip-blocklist-firewall usernames   (allow add NAME)
   All settings:        sudo ip-blocklist-firewall config show
 
 MSG

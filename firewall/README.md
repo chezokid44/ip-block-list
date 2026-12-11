@@ -47,6 +47,47 @@ sudo ip-blocklist-firewall block both --ssh-ports 2222 --web-ports "80 443"
 The change applies straight away. Run `ip-blocklist-firewall block` on its
 own to see the current mode.
 
+## Block IPs that try known bad SSH usernames
+
+The list repo also publishes [`blocklist/usernames.txt`](../blocklist/usernames.txt):
+usernames that attackers try over SSH, such as `admin`, `oracle` or `ubuntu`.
+The agent watches your SSH log, and the moment an IP tries one of those names
+on your server, it blocks that IP, the same way as a listed IP. A bot that
+has never been seen before is cut off on its first try, instead of waiting for
+it to reach the public list.
+
+This is on by default. The `ip-blocklist-firewall-usernames` service does it,
+and the hourly sync downloads the usernames list.
+
+```sh
+sudo ip-blocklist-firewall usernames                  # on or off, how many names and blocked IPs
+ip-blocklist-firewall usernames list                  # the names on the list
+sudo ip-blocklist-firewall usernames blocked          # IPs blocked here for trying one, and which name
+sudo ip-blocklist-firewall usernames unblock 45.1.2.3 # or: unblock all
+```
+
+**Names that never get anyone blocked.** Add your own usernames, and any
+name you or your users might try from an IP that isn't on the allowlist.
+Patterns like `mike*` work:
+
+```sh
+sudo ip-blocklist-firewall usernames allow add mike deploy "mike*"
+ip-blocklist-firewall usernames allow list
+sudo ip-blocklist-firewall usernames allow remove deploy
+```
+
+Adding a name also unblocks the IPs that were blocked for trying it. The names
+are kept in `/etc/ip-blocklist-firewall/usernames-allow.txt` (and the
+scanner's `/etc/ip-blocklist/usernames-allow.txt`, if it is installed here).
+
+Things to know:
+
+- The login accounts of this machine (UID 1000 and up) never get an IP blocked, so mistyping your own password can't lock you out. `root` is not one of them: if you log in as root with a password from IPs that aren't on the allowlist, add `root` to the usernames allowlist. (Set `skip_local_users = no` to turn the login-account rule off.)
+- IPs on the IP allowlist and private addresses are never blocked, whatever name they try.
+- An IP blocked for a username stays blocked, like listed IPs, until you unblock it or turn this off.
+- The IP is blocked from what `block` says. With `block web`, SSH stays open, so username blocking does nothing; use `all`, `ssh` or `both`. `status` warns about this.
+- Turn it off with `sudo ip-blocklist-firewall config set block_usernames no`. That also unblocks the IPs it blocked.
+
 ## Changing settings
 
 Every setting can be changed from the command line. Each value is checked
@@ -73,6 +114,10 @@ sudo ip-blocklist-firewall config reset interval       # back to the default
 | `url` | this repo's list | the list to follow |
 | `drops_per_minute` | `10` | dropped packets written to the kernel log a minute (0 = off) |
 | `file` | `/var/log/ip-blocklist-firewall.log` | activity log (empty = off) |
+| `block_usernames` | `yes` | block IPs that try a listed SSH username |
+| `skip_local_users` | `yes` | never block for a login account of this machine |
+| `ssh_log` | `auto` | where sshd logs: `auto` (the journal, else `/var/log/auth.log`), `journald` or a file |
+| `usernames_url`, `usernames_allowlist` | | the usernames list and the files of names never blocked for |
 | `timeout`, `min_keep_ratio`, `max_entries`, `allowlist`, `directory` | | see `config show` |
 
 The allowlist has its own commands:
@@ -136,6 +181,7 @@ monthly and a year is kept.
 | `sudo ip-blocklist-firewall config show \| get \| set \| reset` | see or change settings |
 | `sudo ip-blocklist-firewall block MODE` | block listed IPs from `all`, `ssh`, `web` or `both` |
 | `sudo ip-blocklist-firewall allow add \| remove \| list` | IPs that are never blocked |
+| `sudo ip-blocklist-firewall usernames` | username blocking: `status`, `list`, `blocked`, `unblock IP\|all`, `allow add\|remove\|list` |
 | `sudo ip-blocklist-firewall remove` | take the blocklist out of the firewall (stop the timer too, or it comes back) |
 | `sudo ip-blocklist-firewall update` | install the newest release from GitHub |
 

@@ -31,6 +31,7 @@ sed 's#^ssh_key =.*#ssh_key = /etc/ip-blocklist/deploy_key#' \
 grep -q '^ssh_key = /etc/ip-blocklist/deploy_key$' "$ROOT/etc/ip-blocklist/config.ini"
 install -m 0644 "$TOP/allowlist.example.txt" "$ROOT/etc/ip-blocklist/allowlist.txt"
 install -m 0644 "$TOP/watch-users.example.txt" "$ROOT/etc/ip-blocklist/watch-users.txt"
+install -m 0644 "$TOP/usernames-allow.example.txt" "$ROOT/etc/ip-blocklist/usernames-allow.txt"
 chmod 0644 "$ROOT/etc/ip-blocklist/config.ini"
 
 DOC=$ROOT/usr/share/doc/ip-blocklist
@@ -70,6 +71,7 @@ done
 install -d -m 0755 "$ROOT/etc/ip-blocklist-firewall"
 install -m 0644 "$FW/config.example.ini"    "$ROOT/etc/ip-blocklist-firewall/config.ini"
 install -m 0644 "$FW/allowlist.example.txt" "$ROOT/etc/ip-blocklist-firewall/allowlist.txt"
+install -m 0644 "$FW/usernames-allow.example.txt" "$ROOT/etc/ip-blocklist-firewall/usernames-allow.txt"
 install -D -m 0644 "$FW/logrotate" "$ROOT/etc/logrotate.d/ip-blocklist-firewall"
 DOC=$ROOT/usr/share/doc/ip-blocklist-firewall
 install -D -m 0644 "$FW/README.md" "$DOC/README.md"

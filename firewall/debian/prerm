@@ -2,7 +2,7 @@
 set -e
 if [ "$1" = remove ]; then
     if [ -d /run/systemd/system ]; then
-        systemctl disable --now ip-blocklist-firewall.timer ip-blocklist-firewall-restore.service >/dev/null 2>&1 || true
+        systemctl disable --now ip-blocklist-firewall.timer ip-blocklist-firewall-restore.service ip-blocklist-firewall-usernames.service >/dev/null 2>&1 || true
         systemctl stop ip-blocklist-firewall.service >/dev/null 2>&1 || true
     fi
     # Take the blocklist out of the firewall when the package goes.
