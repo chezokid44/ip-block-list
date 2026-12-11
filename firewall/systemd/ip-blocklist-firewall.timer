@@ -1,0 +1,14 @@
+[Unit]
+Description=IP blocklist firewall: hourly update
+Documentation=https://github.com/chezokid44/ip-block-list
+
+[Timer]
+# 2 minutes after every boot, then every hour. Downloads are skipped when the
+# list hasn't changed, so this costs next to nothing.
+OnBootSec=2min
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

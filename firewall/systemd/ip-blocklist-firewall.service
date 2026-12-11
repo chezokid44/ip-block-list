@@ -1,0 +1,27 @@
+[Unit]
+Description=IP blocklist firewall: download the list and update the firewall
+Documentation=https://github.com/chezokid44/ip-block-list
+Wants=network-online.target
+After=network-online.target nftables.service netfilter-persistent.service ip-blocklist-firewall-restore.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/lib/ip-blocklist-firewall/ipblocklist_firewall.py -c /etc/ip-blocklist-firewall/config.ini sync
+StateDirectory=ip-blocklist-firewall
+StateDirectoryMode=0755
+# Be gentle on a low-powered machine.
+Nice=10
+IOSchedulingClass=idle
+# Runs as root (changing the firewall needs it), with only what it needs.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native

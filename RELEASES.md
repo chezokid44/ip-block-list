@@ -4,6 +4,7 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.4.0 | Firewall agent: block the list on any server | latest `main` when released |
 | v1.3.0 | Reason each IP is listed | latest `main` when released |
 | v1.2.0 | Watched SSH usernames | latest `main` when released |
 | v1.1.0 | List all IPs seen; manage the allowlist from the command line | latest `main` when released |
@@ -13,6 +14,19 @@ Each step of the build is a release. The tag must point at the commit listed.
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.4.0: Firewall agent: block the list on any server
+
+- New package, `ip-blocklist-firewall`, for any Debian/Ubuntu server that wants to block the IPs on the list. Install it with `sudo apt install ./ip-blocklist-firewall_1.4.0_all.deb`. It doesn't need the scanner.
+- Downloads the list every hour (skipped when it hasn't changed) and makes the firewall match it: newly listed IPs are blocked, IPs taken off the list are unblocked.
+- Choose what listed IPs are blocked from with `block = all | ssh | web | both` in `/etc/ip-blocklist-firewall/config.ini`. The default is `all`. Ports are set with `ssh_ports` (default 22) and `web_ports` (default 80 443).
+- Uses nftables if installed, otherwise ipset with iptables, otherwise plain iptables. It works in its own table, sets or chain and leaves your rules alone.
+- The list is loaded again at boot from the last copy on disk, before the network comes up.
+- Never blocks the allowlist (`/etc/ip-blocklist-firewall/allowlist.txt`, plus the scanner's allowlist if it's on the same machine), or private and loopback addresses. If a download fails or looks broken, the last good list stays in place.
+- Commands: `ip-blocklist-firewall sync | status | check IP | remove | update`.
+- The scanner package (`ip-blocklist`) is unchanged apart from the version number.
+
+**Attach all four files from `dist/` to the release**: both `.deb` files and both `.sha256` files.
 
 ## v1.3.0: Reason each IP is listed
 

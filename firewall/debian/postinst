@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    install -d -m 0755 /var/lib/ip-blocklist-firewall
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable ip-blocklist-firewall-restore.service >/dev/null 2>&1 || true
+        systemctl enable --now ip-blocklist-firewall.timer >/dev/null 2>&1 || true
+        # First sync now, in the background, so install doesn't wait on it.
+        systemctl start --no-block ip-blocklist-firewall.service >/dev/null 2>&1 || true
+    fi
+    if [ -z "$2" ]; then
+        cat <<MSG
+
+ip-blocklist-firewall is installed. It downloads the blocklist now and then
+every hour, and blocks the listed IPs on all ports.
+
+  Status:              sudo ip-blocklist-firewall status
+  Block SSH/web only:  set "block = ssh", "web" or "both" in
+                       /etc/ip-blocklist-firewall/config.ini, then
+                       sudo ip-blocklist-firewall sync
+  Never block an IP:   add it to /etc/ip-blocklist-firewall/allowlist.txt
+
+MSG
+    fi
+fi
+exit 0

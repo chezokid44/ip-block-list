@@ -1,0 +1,15 @@
+Package: ip-blocklist-firewall
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.7), systemd
+Recommends: nftables | ipset | iptables
+Maintainer: chezokid44 <137169907+chezokid44@users.noreply.github.com>
+Homepage: https://github.com/chezokid44/ip-block-list
+Description: block the IPs on the public ip-block-list in the local firewall
+ Downloads the ip-block-list (IPs with repeated failed SSH logins or HTTP
+ 404s) every hour and keeps the firewall in step with it, using nftables,
+ ipset or iptables. Can block listed IPs from every port, or from SSH or
+ websites only. Restores the list at boot and never blocks allowlisted or
+ private addresses.
