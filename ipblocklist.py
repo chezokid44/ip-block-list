@@ -19,6 +19,9 @@ Usage:
                                          show or edit the allowlist
   ipblocklist.py [-c CONFIG] users list|add NAME|remove NAME
                                          show or edit the watched SSH usernames
+  ipblocklist.py [-c CONFIG] proxy list|update-cloudflare
+                                         show the trusted proxy ranges, or
+                                         download Cloudflare's current ranges
   ipblocklist.py [-c CONFIG] export [-o FILE] [--no-header]
                                          write listed IPs to blocklist.txt
   ipblocklist.py [-c CONFIG] publish [--no-scan] [-v]
@@ -76,6 +79,19 @@ DEFAULTS = {
         # Paths browsers request on their own; a 404 on these is not counted.
         "ignore_paths": "/favicon.ico /robots.txt /apple-touch-icon*.png",
     },
+    "proxy": {
+        # Reverse proxies, load balancers and tunnels in front of the web
+        # server (IPs/CIDRs). A request logged from one of these is counted
+        # against the client IP the proxy passed on (CF-Connecting-IP,
+        # X-Forwarded-For or X-Real-IP, when the log records them), and the
+        # proxy itself is never counted or listed.
+        "trusted_proxies": "",
+        # yes: also trust Cloudflare's published ranges and CF-Connecting-IP.
+        "cloudflare": "no",
+        # Cloudflare's ranges, refreshed by `proxy update-cloudflare` and by
+        # the daily publish. The built-in copy is used until it exists.
+        "cloudflare_ranges_file": "/var/lib/ip-blocklist/cloudflare-ips.txt",
+    },
     "export": {
         # Put this inside your local copy of the git repo.
         "output": "/var/lib/ip-blocklist/repo/blocklist/blocklist.txt",
@@ -119,6 +135,12 @@ SSH_FAILURES = [
 HTTP_LINE = re.compile(
     r'^(?:\S+ )?(\S+) \S+ \S+ \[[^\]]*\] "((?:[^"\\]|\\.)*)" (\d{3})(?: |$)'
 )
+# The rest of an access log line after the status: quoted fields ("referer"),
+# name="value" fields (x_forwarded_for="1.2.3.4") and bare words. A quoted
+# field is read whole, so text inside a user agent can never pose as a field.
+LOG_TOKEN = re.compile(r'\s*(?:"(?:[^"\\]|\\.)*"|([A-Za-z][\w-]*)="((?:[^"\\]|\\.)*)"|\S+)')
+# name="value" fields that carry the client IP a proxy passed on.
+PROXY_FIELDS = ("cf_connecting_ip", "x_forwarded_for", "x_real_ip")
 
 
 def normalize_ip(text):
@@ -178,9 +200,23 @@ def parse_auth_log_line(line):
     return parse_ssh_message(line[m.end():])
 
 
+def log_fields(rest):
+    """name="value" fields of the end of an access log line, names in lower
+    case with '-' as '_'. Only PROXY_FIELDS are kept."""
+    fields = {}
+    for m in LOG_TOKEN.finditer(rest):
+        if m.group(1):
+            name = m.group(1).lower().replace("-", "_")
+            if name in PROXY_FIELDS:
+                fields[name] = m.group(2)
+    return fields
+
+
 def parse_http_line(line, statuses, ignore_paths=()):
     """Parse a combined/common/vhost_combined access log line.
-    Returns (ip, 1, status) when the status is one of statuses, else None."""
+    Returns (ip, 1, status, fields) when the status is one of statuses, else
+    None. ip is the address that connected; fields holds the client IP
+    headers the log recorded (see log_fields)."""
     m = HTTP_LINE.match(line)
     if not m or int(m.group(3)) not in statuses:
         return None
@@ -190,7 +226,46 @@ def parse_http_line(line, statuses, ignore_paths=()):
         if any(fnmatch.fnmatchcase(path, p) for p in ignore_paths):
             return None
     ip = normalize_ip(m.group(1))
-    return (ip, 1, int(m.group(3))) if ip else None
+    if not ip:
+        return None
+    return (ip, 1, int(m.group(3)), log_fields(line[m.end():]))
+
+
+def header_ip(text):
+    """An IP from a header value: "1.2.3.4", "1.2.3.4:5678", "[2001:db8::1]:80".
+    None for "-", empty or anything else."""
+    text = text.strip()
+    ip = normalize_ip(text)
+    if ip is None and text.count(":") == 1:  # IPv4 with a port
+        ip = normalize_ip(text.split(":")[0])
+    if ip is None and text.startswith("[") and "]:" in text:
+        ip = normalize_ip(text[1:text.index("]")])
+    return ip
+
+
+def real_client_ip(peer, fields, proxies, cloudflare=False):
+    """The client behind a request. A peer that is not a trusted proxy is the
+    client. From a trusted proxy, the client is CF-Connecting-IP (Cloudflare
+    only), else the right-most X-Forwarded-For entry that is not a trusted
+    proxy (entries further left are whatever the client sent, so they can be
+    faked), else X-Real-IP. None when the log does not say: only proxies."""
+    if peer not in proxies:
+        return peer
+    if cloudflare:
+        ip = header_ip(fields.get("cf_connecting_ip", ""))
+        if ip is not None and ip not in proxies:
+            return ip
+    chain = [p for p in fields.get("x_forwarded_for", "").split(",") if p.strip()]
+    for item in reversed(chain):
+        ip = header_ip(item)
+        if ip is None:
+            break  # junk: nothing to the left of it can be trusted
+        if ip not in proxies:
+            return ip
+    ip = header_ip(fields.get("x_real_ip", ""))
+    if ip is not None and ip not in proxies:
+        return ip
+    return None
 
 
 # -------------------------------------------------------------- allowlist
@@ -215,6 +290,91 @@ class Allowlist:
 
     def __contains__(self, ip):
         return any(ip.version == n.version and ip in n for n in self.networks)
+
+
+# Cloudflare's published ranges (https://www.cloudflare.com/ips/), as of
+# 2026-12-11. `proxy update-cloudflare` downloads the current list.
+CLOUDFLARE_RANGES = """
+173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18
+108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22
+198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13
+131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32
+2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+""".split()
+CLOUDFLARE_URLS = ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6")
+
+
+class TrustedProxies(Allowlist):
+    """[proxy] trusted_proxies, plus Cloudflare's ranges when enabled."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cloudflare = cfg.getboolean("proxy", "cloudflare")
+        self.cloudflare_source = None
+        for entry in cfg.get("proxy", "trusted_proxies").replace(",", " ").split():
+            try:
+                self.networks.append(parse_allow_entry(entry))
+            except ValueError:
+                warn(f"[proxy] trusted_proxies: not an IP or CIDR: {entry!r}")
+        if self.cloudflare:
+            path = cfg.get("proxy", "cloudflare_ranges_file")
+            nets = read_ranges(path)
+            self.cloudflare_source = path if nets else "built-in list"
+            self.networks.extend(nets or [ipaddress.ip_network(n) for n in CLOUDFLARE_RANGES])
+
+
+def read_ranges(path):
+    """CIDR ranges from a file (one per line, '#' comments); [] if missing."""
+    nets = []
+    for line in _read_lines_of(path) if path else []:
+        net = _entry_of(line)
+        if net is not None:
+            nets.append(net)
+    return nets
+
+
+def protected(cfg):
+    """Everything that must never be counted or listed: the allowlist and the
+    trusted proxies."""
+    allow = Allowlist(cfg.get("general", "allowlist"))
+    allow.networks.extend(TrustedProxies(cfg).networks)
+    return allow
+
+
+def update_cloudflare_ranges(path, timeout=20):
+    """Download Cloudflare's ranges into path. Returns how many ranges."""
+    import urllib.request
+    nets = []
+    for url in CLOUDFLARE_URLS:
+        req = urllib.request.Request(url, headers={"User-Agent": "ip-blocklist"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = r.read(100000).decode("ascii", "replace")
+        got = [ipaddress.ip_network(l.strip()) for l in text.splitlines() if l.strip()]
+        if not got:
+            raise ValueError(f"{url} returned no ranges")
+        nets.extend(got)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    _write_atomic(path, f"# Cloudflare IP ranges, downloaded {stamp}\n"
+                  + "".join(f"{n}\n" for n in nets))
+    return len(nets)
+
+
+def refresh_cloudflare_ranges(cfg, max_age=7 * 86400):
+    """Best effort, from the daily publish: refresh Cloudflare's ranges when
+    they are enabled and more than a week old. Never fails the run."""
+    if not cfg.getboolean("proxy", "cloudflare"):
+        return
+    path = cfg.get("proxy", "cloudflare_ranges_file")
+    try:
+        if time.time() - os.stat(path).st_mtime < max_age:
+            return
+    except FileNotFoundError:
+        pass
+    try:
+        update_cloudflare_ranges(path)
+    except (OSError, ValueError) as e:
+        warn(f"could not refresh Cloudflare's IP ranges ({e}); "
+             "using the copy already there")
 
 
 def parse_allow_entry(text):
@@ -559,7 +719,8 @@ class Scanner:
         self.cfg = cfg
         self.verbose = verbose
         self.threshold = cfg.getint("general", "threshold")
-        self.allow = Allowlist(cfg.get("general", "allowlist"))
+        self.proxies = TrustedProxies(cfg)
+        self.allow = protected(cfg)  # allowlist + trusted proxies
         self.ignore_private = cfg.getboolean("general", "ignore_private")
         self.statuses = {int(s) for s in cfg.get("http", "statuses").split()}
         self.ignore_paths = cfg.get("http", "ignore_paths").split()
@@ -570,6 +731,8 @@ class Scanner:
         self.watch_users = set(read_watch_users(cfg.get("ssh", "watch_users_file")))
         self.watch_hits = 0
         self.counted_pids = set()  # sshd processes already counted this run
+        self.proxied = 0           # failures counted against the real client
+        self.proxy_unknown = 0     # from a trusted proxy, client not in the log
 
     def log(self, msg):
         if self.verbose:
@@ -600,6 +763,13 @@ class Scanner:
         if not result:
             return
         ip, count = result[0], result[1]
+        if kind == 1 and ip in self.proxies:
+            client = real_client_ip(ip, result[3], self.proxies, self.proxies.cloudflare)
+            if client is None:
+                self.proxy_unknown += count
+                return
+            ip = client
+            self.proxied += count
         if (self.ignore_private and not ip.is_global) or ip in self.allow:
             self.skipped += count
             return
@@ -679,8 +849,13 @@ class Scanner:
         print(f"Read {total_lines} new lines. Counted {failures} failures from "
               f"{len(self.counts)} IPs (skipped {self.skipped} allowlisted or private). "
               + (f"{self.watch_hits} of them on watched SSH usernames. " if self.watch_hits else "")
+              + (f"{self.proxied} counted against the client behind a trusted proxy. "
+                 if self.proxied else "")
+              + (f"Not counted: {self.proxy_unknown} from a trusted proxy that did not log "
+                 "the client IP (see README: behind a proxy). " if self.proxy_unknown else "")
               + f"Newly listed: {listed_after - listed_before}. Total listed: {listed_after}."
-              + (f" Removed {removed} allowlisted IPs from the database." if removed else ""))
+              + (f" Removed {removed} allowlisted or trusted-proxy IPs from the database."
+                 if removed else ""))
         return listed_after - listed_before
 
 
@@ -699,7 +874,8 @@ def count_listed(conn):
 
 
 def remove_allowlisted(conn, allow):
-    """Drop IPs that were counted before they were added to the allowlist."""
+    """Drop IPs that were counted before they were added to the allowlist
+    (or to the trusted proxies)."""
     if not allow.networks:
         return 0
     doomed = [(ip,) for (ip,) in conn.execute("SELECT ip FROM ips")
@@ -882,7 +1058,7 @@ def publish(conn, cfg, log=print):
     before = (set(ips_in_text(shown.stdout))
               if shown is not None and shown.returncode == 0 else set())
     changed, count = export_blocklist(
-        conn, path, Allowlist(cfg.get("general", "allowlist")),
+        conn, path, protected(cfg),
         cfg.getboolean("export", "header"), cfg.get("export", "title"),
         cfg.getboolean("export", "reasons"))
     after = set(read_exported_ips(path) or [])
@@ -999,6 +1175,10 @@ def main(argv=None):
     q.add_argument("names", nargs="+")
     q = users.add_parser("remove", help="stop watching a username")
     q.add_argument("names", nargs="+")
+    p = sub.add_parser("proxy", help="show the trusted proxies, or update Cloudflare's ranges")
+    proxy = p.add_subparsers(dest="action", required=True)
+    proxy.add_parser("list", help="show the trusted proxy ranges")
+    proxy.add_parser("update-cloudflare", help="download Cloudflare's current IP ranges")
     p = sub.add_parser("show", help="show counters for one IP")
     p.add_argument("ip")
     sub.add_parser("stats", help="show totals")
@@ -1020,12 +1200,38 @@ def main(argv=None):
         if rc is not None:
             return rc
     drop_to_service_user()
+    if args.cmd == "proxy":
+        return proxy_command(args, cfg)
     db_path = cfg.get("general", "database")
     conn = open_db(db_path)
     try:
         return run_command(args, cfg, db_path, conn)
     finally:
         conn.close()
+
+
+def proxy_command(args, cfg):
+    if args.action == "update-cloudflare":
+        path = cfg.get("proxy", "cloudflare_ranges_file")
+        try:
+            n = update_cloudflare_ranges(path)
+        except (OSError, ValueError) as e:
+            print(f"error: could not download Cloudflare's ranges: {e}", file=sys.stderr)
+            return 1
+        print(f"Saved {n} Cloudflare ranges to {path}."
+              + ("" if cfg.getboolean("proxy", "cloudflare") else
+                 " They are only used with [proxy] cloudflare = yes."))
+        return 0
+    proxies = TrustedProxies(cfg)
+    if not proxies.networks:
+        print("No trusted proxies. Set [proxy] trusted_proxies or cloudflare = yes "
+              "if the web server is behind a proxy or tunnel.")
+        return 0
+    for net in proxies.networks:
+        print(format_allow_entry(net))
+    if proxies.cloudflare:
+        print(f"(Cloudflare ranges from {proxies.cloudflare_source})")
+    return 0
 
 
 def allow_command(args, path):
@@ -1116,6 +1322,8 @@ def run_command(args, cfg, db_path, conn):
                       file=sys.stderr)
                 return 1
             scan_errors = 0
+            if args.cmd == "publish":
+                refresh_cloudflare_ranges(cfg)
             if args.cmd == "scan" or not args.no_scan:
                 scanner = Scanner(cfg, args.verbose)
                 scanner.run(conn)
@@ -1131,10 +1339,10 @@ def run_command(args, cfg, db_path, conn):
     elif args.cmd == "list" and args.all:
         print_all_ips(conn)
     elif args.cmd == "list":
-        for ip in listed_ips(conn, Allowlist(cfg.get("general", "allowlist"))):
+        for ip in listed_ips(conn, protected(cfg)):
             print(ip)
     elif args.cmd == "allow":  # an add: drop it from the database too
-        removed = remove_allowlisted(conn, Allowlist(cfg.get("general", "allowlist")))
+        removed = remove_allowlisted(conn, protected(cfg))
         conn.commit()
         if removed:
             print(f"Removed {removed} IP(s) from the database; the next "
@@ -1143,7 +1351,7 @@ def run_command(args, cfg, db_path, conn):
         path = args.output or cfg.get("export", "output")
         header = cfg.getboolean("export", "header") and not args.no_header
         changed, count = export_blocklist(
-            conn, path, Allowlist(cfg.get("general", "allowlist")),
+            conn, path, protected(cfg),
             header, cfg.get("export", "title"),
             cfg.getboolean("export", "reasons") and not args.no_reasons)
         print(f"{'Wrote' if changed else 'Unchanged:'} {path} ({count} IPs)")

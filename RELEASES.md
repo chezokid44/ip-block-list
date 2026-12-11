@@ -4,6 +4,7 @@ Each step of the build is a release. The tag must point at the commit listed.
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | latest `main` when released |
 | v1.4.0 | Firewall agent: block the list on any server | latest `main` when released |
 | v1.3.0 | Reason each IP is listed | latest `main` when released |
 | v1.2.0 | Watched SSH usernames | latest `main` when released |
@@ -14,6 +15,18 @@ Each step of the build is a release. The tag must point at the commit listed.
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.5.0: Real client IP behind Cloudflare, proxies and tunnels
+
+- New `[proxy]` settings for a web server behind Cloudflare, a reverse proxy, a load balancer or a tunnel (such as Cloudflare Tunnel). `trusted_proxies` lists your proxies (`127.0.0.1 ::1` for a tunnel on the same machine). `cloudflare = yes` also trusts Cloudflare's published IP ranges.
+- A failed request from a trusted proxy now counts against the real client: `CF-Connecting-IP` (Cloudflare only), else the right-most `X-Forwarded-For` entry that isn't a trusted proxy, else `X-Real-IP`. The headers are only read from trusted proxies, since any client can fake them.
+- **Trusted proxies are never counted or listed.** Any already listed are removed at the next scan and drop off the public list at the next upload. A request from a proxy whose client IP isn't logged is not counted, and `scan` reports how many there were.
+- The default Apache and nginx log formats don't record these headers. The README section "Behind Cloudflare, a proxy or a tunnel" gives the log format to use, or the `real_ip` / `mod_remoteip` setup instead.
+- New commands: `ip-blocklist proxy list` shows the trusted ranges, and `ip-blocklist proxy update-cloudflare` downloads Cloudflare's current ranges. The daily upload refreshes them once a week; a built-in copy is used until the first download.
+- Nothing changes until you set `[proxy]`. Your existing `/etc/ip-blocklist/config.ini` is kept on update, so add the section by hand (see `config.example.ini` in the repo).
+- The firewall agent (`ip-blocklist-firewall`) is unchanged apart from the version number.
+
+Update with `sudo ip-blocklist-update`. **Attach all four files from `dist/` to the release**: both `.deb` files and both `.sha256` files.
 
 ## v1.4.0: Firewall agent: block the list on any server
 

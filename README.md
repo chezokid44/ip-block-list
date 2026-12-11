@@ -218,6 +218,8 @@ ip-blocklist allow remove 203.0.113.7
 ip-blocklist users list         # show watched SSH usernames
 ip-blocklist users add root admin
 ip-blocklist users remove admin
+ip-blocklist proxy list         # show the trusted proxy ranges
+ip-blocklist proxy update-cloudflare   # download Cloudflare's current ranges
 ```
 
 Add `-c /path/to/config.ini` to use a config file other than `/etc/ip-blocklist/config.ini`.
@@ -237,6 +239,8 @@ most likely to change are:
 | `[http] statuses` | `404` | Add `401` to also count failed HTTP logins |
 | `[http] ignore_paths` | favicon, robots.txt, touch icons | 404s on these paths don't count |
 | `[export] output` | `/var/lib/ip-blocklist/repo/blocklist/blocklist.txt` | Where the list is written; must be inside the git clone for `publish` |
+| `[proxy] trusted_proxies` | (none) | Proxies/tunnels in front of the web server; see [below](#behind-cloudflare-a-proxy-or-a-tunnel) |
+| `[proxy] cloudflare` | `no` | `yes` trusts Cloudflare's IP ranges and `CF-Connecting-IP` |
 | `[git] ssh_key` | (none) | Deploy key used to push |
 
 ### Allowlist
@@ -281,11 +285,123 @@ allowlist.
 
 The names are kept in `/etc/ip-blocklist/watch-users.txt`.
 
+### Behind Cloudflare, a proxy or a tunnel
+
+If your site sits behind Cloudflare, a reverse proxy, a load balancer or a
+tunnel (such as Cloudflare Tunnel), every request reaches the web server from
+the proxy, so the access log shows the proxy's IP. Without the steps below the
+scanner would count the bots' 404s against the proxy and list it. Two things
+fix that:
+
+1. **Tell the scanner which proxies to trust**, in `/etc/ip-blocklist/config.ini`:
+
+   ```ini
+   [proxy]
+   # Your own proxy, or 127.0.0.1 ::1 for a tunnel or proxy on this machine.
+   trusted_proxies = 127.0.0.1 ::1
+   # Only if the site is behind Cloudflare: trust its published ranges.
+   cloudflare = yes
+   ```
+
+   Trusted proxies are never counted or listed. Any that are already listed
+   are removed at the next scan and dropped from the public list at the next
+   upload. With `cloudflare = yes` the scanner uses a built-in copy of
+   [Cloudflare's ranges](https://www.cloudflare.com/ips/) until
+   `sudo ip-blocklist proxy update-cloudflare` downloads the current list; the
+   daily upload refreshes it once a week. Check with `sudo ip-blocklist proxy list`.
+
+2. **Get the real client IP into the access log.** The default Apache and
+   nginx log formats don't record it. Pick one of the two ways below.
+
+The scanner only reads the client IP from a request that came from a trusted
+proxy. Anyone can send a fake `X-Forwarded-For`, so from anywhere else the
+headers are ignored. From a trusted proxy it uses, in order:
+
+- `CF-Connecting-IP`, only with `cloudflare = yes`;
+- the right-most `X-Forwarded-For` entry that isn't a trusted proxy (entries
+  further left are whatever the client sent, so they can be faked);
+- `X-Real-IP`.
+
+A request from a trusted proxy whose client IP isn't in the log is not
+counted at all, and `scan` says how many there were.
+
+#### Way 1: log the headers (works with any setup)
+
+Add the headers to the end of the log line as `name="value"` fields. The
+scanner looks for `cf_connecting_ip=`, `x_forwarded_for=` and `x_real_ip=`.
+The rest of the line stays the standard combined format, so other log tools
+still read it.
+
+**nginx:** create `/etc/nginx/conf.d/ip-blocklist-log.conf`:
+
+```nginx
+log_format blocklist '$remote_addr - $remote_user [$time_local] "$request" '
+                     '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+                     'cf_connecting_ip="$http_cf_connecting_ip" '
+                     'x_forwarded_for="$http_x_forwarded_for" '
+                     'x_real_ip="$http_x_real_ip"';
+```
+
+Then use it in `/etc/nginx/nginx.conf` (and in any server block that sets its
+own `access_log`):
+
+```nginx
+access_log /var/log/nginx/access.log blocklist;
+```
+
+Run `sudo nginx -t && sudo systemctl reload nginx`.
+
+**Apache:** create `/etc/apache2/conf-available/ip-blocklist-log.conf`:
+
+```apache
+LogFormat "%h %l %u %t \"%r\" %>s %O \"%{Referer}i\" \"%{User-Agent}i\" cf_connecting_ip=\"%{CF-Connecting-IP}i\" x_forwarded_for=\"%{X-Forwarded-For}i\" x_real_ip=\"%{X-Real-IP}i\"" blocklist
+```
+
+Enable it with `sudo a2enconf ip-blocklist-log`, then in each site in
+`/etc/apache2/sites-enabled/` change `CustomLog ... combined` to
+`CustomLog ... blocklist`. Run `sudo apachectl configtest && sudo systemctl
+reload apache2`.
+
+#### Way 2: let the web server replace the IP
+
+nginx's `real_ip` module and Apache's `mod_remoteip` put the client IP in the
+log's first field themselves. Still set `[proxy]` as in step 1, so a request
+that arrives without the header never gets the proxy listed.
+
+**nginx**, in `/etc/nginx/conf.d/real-ip.conf` (for Cloudflare, one
+`set_real_ip_from` line per range at https://www.cloudflare.com/ips/):
+
+```nginx
+set_real_ip_from 127.0.0.1;          # your proxy or tunnel
+set_real_ip_from 173.245.48.0/20;    # ... each Cloudflare range
+real_ip_header CF-Connecting-IP;     # or X-Forwarded-For for another proxy
+real_ip_recursive on;
+```
+
+**Apache:** run `sudo a2enmod remoteip` and create
+`/etc/apache2/conf-available/remoteip.conf`:
+
+```apache
+RemoteIPHeader CF-Connecting-IP
+# or: RemoteIPHeader X-Forwarded-For
+RemoteIPTrustedProxy 127.0.0.1
+RemoteIPTrustedProxy 173.245.48.0/20
+# ... one line for each Cloudflare range
+LogFormat "%a %l %u %t \"%r\" %>s %O \"%{Referer}i\" \"%{User-Agent}i\"" combined
+```
+
+Then `sudo a2enconf remoteip && sudo systemctl reload apache2`. The `%a` in the
+log format makes the log show the client instead of the proxy.
+
+**SSH through a tunnel** (for example `cloudflared access ssh`) reaches sshd
+from `127.0.0.1`, and sshd logs no client IP for it, so those attempts can't
+be counted. Local addresses are skipped anyway.
+
 ### How failures are counted
 
 - **SSH:** each `Failed password` (or `Failed publickey`, etc.) line for a real user counts as one failure. An `Invalid user` line counts once for a user that doesn't exist. The `Failed ... for invalid user` lines that follow it are not counted, so a single attempt is never counted twice.
 - **Watched usernames:** a connection that tried a watched name and didn't log in counts once, if it wasn't already counted above.
-- **HTTP:** each request that gets a 404 response counts as one failure.
+- **HTTP:** each request that gets a 404 response counts as one failure. A request from a trusted proxy counts against the client IP the proxy passed on (see above).
 
 ### Tests
 
