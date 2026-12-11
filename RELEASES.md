@@ -17,7 +17,8 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 
 | Version | Step | Commit |
 |---------|------|--------|
-| v1.6.0 | Firewall agent: activity log and health check | merge of this PR |
+| v1.7.0 | Firewall agent: change settings from the command line | merge of this PR |
+| v1.6.0 | Firewall agent: activity log and health check | `b760fa2` (merge of PR #4) |
 | v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | `ab5b64f` (merge of PR #2) |
 | v1.4.0 | Firewall agent: block the list on any server | `3e85f19` (merge of PR #1) |
 | v1.3.0 | Reason each IP is listed | latest `main` when released |
@@ -29,6 +30,18 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.7.0: Firewall agent: change settings from the command line
+
+- `ip-blocklist-firewall config show` lists every setting with its value and what it does, and marks the ones you have changed. `config get NAME` prints one.
+- `sudo ip-blocklist-firewall config set NAME VALUE` changes a setting, and `config reset NAME` puts it back to the default. The value is checked before it is saved, comments in the file are kept, and the change applies straight away. A new `url` is downloaded at once.
+- `sudo ip-blocklist-firewall block ssh` (or `web`, `both`, `all`) is a shortcut for the block mode, with `--ssh-ports` and `--web-ports` to set the ports at the same time.
+- `sudo ip-blocklist-firewall allow add IP [-m note]`, `allow remove IP` and `allow list` manage the allowlist. An IP added there is unblocked straight away.
+- New setting `interval`: how often to sync (`hourly` by default; for example `config set interval 30min`, `2h` or `daily`). It updates the systemd timer, and `status` shows it.
+- Every change is written to the activity log.
+- The scanner (`ip-blocklist`) is unchanged apart from the version number.
+
+**Attach:** `ip-blocklist_1.7.0_all.deb`, `ip-blocklist_1.7.0_all.deb.sha256`, `ip-blocklist-firewall_1.7.0_all.deb`, `ip-blocklist-firewall_1.7.0_all.deb.sha256`.
 
 ## v1.6.0: Firewall agent: activity log and health check
 

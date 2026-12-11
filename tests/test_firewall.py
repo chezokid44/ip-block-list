@@ -80,6 +80,10 @@ class Base(unittest.TestCase):
             """) + textwrap.dedent(extra))
         return path
 
+    def read_log(self):
+        with open(os.path.join(self.dir, "activity.log")) as f:
+            return f.read()
+
     def run_main(self, *argv, backend=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
@@ -411,10 +415,6 @@ class TestCommands(Base):
         self.assertEqual(code, 1)
         self.assertIn("not on the list", out)
 
-    def read_log(self):
-        with open(os.path.join(self.dir, "activity.log")) as f:
-            return f.read()
-
     def test_sync_writes_activity_log(self):
         cfg = self.config()
         self.run_main("-c", cfg, "sync")
@@ -486,6 +486,209 @@ class TestCommands(Base):
         _, out, _ = self.run_main("-c", cfg, "status")
         self.assertIn("TCP ports 22, 80, 443", out)
         self.assertIn("Blocked in list:  4", out)
+
+
+class TestIniEditing(unittest.TestCase):
+    TEXT = textwrap.dedent("""\
+        # top comment
+        [source]
+        # The list to follow.
+        url = https://example.com/list.txt
+
+        [firewall]
+        # all, ssh, web or both
+        block = all
+        allowlist = /a.txt
+            /b.txt
+        # max
+        max_entries = 10
+
+        [log]
+        file = /x.log
+        """)
+
+    def test_replace_keeps_comments(self):
+        out = fw.set_ini_value(self.TEXT, "firewall", "block", "ssh")
+        self.assertIn("# all, ssh, web or both\nblock = ssh\n", out)
+        self.assertEqual(out.replace("block = ssh", "block = all"), self.TEXT)
+
+    def test_replace_multiline_value(self):
+        out = fw.set_ini_value(self.TEXT, "firewall", "allowlist", "/c.txt")
+        self.assertIn("allowlist = /c.txt\n# max\n", out)
+        self.assertNotIn("/b.txt", out)
+
+    def test_insert_into_existing_section(self):
+        out = fw.set_ini_value(self.TEXT, "source", "interval", "30min")
+        self.assertIn("url = https://example.com/list.txt\ninterval = 30min\n\n[firewall]", out)
+
+    def test_insert_new_section(self):
+        out = fw.set_ini_value(self.TEXT, "state", "directory", "/s")
+        self.assertTrue(out.endswith("file = /x.log\n\n[state]\ndirectory = /s\n"))
+        self.assertEqual(fw.set_ini_value("", "log", "file", ""), "[log]\nfile = \n")
+
+    def test_remove(self):
+        out = fw.set_ini_value(self.TEXT, "firewall", "max_entries", None)
+        self.assertNotIn("max_entries", out)
+        self.assertEqual(fw.set_ini_value(self.TEXT, "firewall", "action", None), self.TEXT)
+
+    def test_same_key_other_section_untouched(self):
+        text = "[log]\nfile = /x\n[other]\nfile = /y\n"
+        self.assertEqual(fw.set_ini_value(text, "log", "file", "/z"),
+                         "[log]\nfile = /z\n[other]\nfile = /y\n")
+
+    def test_resolve_setting(self):
+        self.assertEqual(fw.resolve_setting("block"), ("firewall", "block"))
+        self.assertEqual(fw.resolve_setting("firewall.block"), ("firewall", "block"))
+        self.assertEqual(fw.resolve_setting("drops-per-minute"), ("log", "drops_per_minute"))
+        for bad in ("nonsense", "log.block"):
+            with self.assertRaises(fw.Error):
+                fw.resolve_setting(bad)
+
+    def test_parse_interval(self):
+        self.assertEqual(fw.parse_interval("hourly"), 3600)
+        self.assertEqual(fw.parse_interval("daily"), 86400)
+        self.assertEqual(fw.parse_interval("30min"), 1800)
+        self.assertEqual(fw.parse_interval("15m"), 900)
+        self.assertEqual(fw.parse_interval("2h"), 7200)
+        self.assertEqual(fw.parse_interval("2 hours"), 7200)
+        for bad in ("1min", "30s", "8d", "often"):
+            with self.assertRaises(fw.Error, msg=bad):
+                fw.parse_interval(bad)
+
+    def test_packaged_example_round_trips(self):
+        example = os.path.join(os.path.dirname(__file__), "..", "firewall", "config.example.ini")
+        with open(example) as f:
+            text = f.read()
+        out = fw.set_ini_value(text, "firewall", "block", "web")
+        self.assertEqual(len(out.splitlines()), len(text.splitlines()))
+        self.assertIn("\nblock = web\n", out)
+
+
+class TestConfigCommands(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(fw, "apply_timer_interval")
+        self.timer = p.start()
+        self.addCleanup(p.stop)
+
+    def text(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def test_set_validates_and_applies(self):
+        cfg = self.config()
+        b = FakeBackend()
+        self.run_main("-c", cfg, "sync", backend=b)
+        code, out, err = self.run_main("-c", cfg, "config", "set", "block", "ssh", backend=b)
+        self.assertEqual(code, 0, err)
+        self.assertIn("block: all -> ssh", out)
+        self.assertIn("on TCP port 22", out)
+        self.assertEqual(fw.Config(cfg).ports, [22])
+        self.assertIn("config: block changed from 'all' to 'ssh'", self.read_log())
+
+        before = self.text(cfg)
+        code, _, err = self.run_main("-c", cfg, "config", "set", "block", "mail")
+        self.assertEqual(code, 1)
+        self.assertIn("block must be", err)
+        self.assertEqual(self.text(cfg), before)
+
+    def test_set_ports_list_and_get(self):
+        cfg = self.config()
+        self.run_main("-c", cfg, "config", "set", "ssh_ports", "22,", "2222")
+        self.assertEqual(self.run_main("-c", cfg, "config", "get", "ssh_ports")[1], "22 2222\n")
+        self.assertEqual(self.run_main("-c", cfg, "config", "get", "web_ports")[1], "80 443\n")
+
+    def test_reset(self):
+        cfg = self.config("action = reject\n")
+        self.run_main("-c", cfg, "config", "reset", "action")
+        self.assertNotIn("action", self.text(cfg))
+        _, out, _ = self.run_main("-c", cfg, "config", "reset", "action")
+        self.assertIn("already drop", out)
+
+    def test_non_firewall_settings_wait_for_next_sync(self):
+        cfg = self.config()
+        b = FakeBackend()
+        _, out, _ = self.run_main("-c", cfg, "config", "set", "timeout", "30", backend=b)
+        self.assertIn("next sync", out)
+        self.assertEqual(b.applied, [])
+
+    def test_interval_updates_timer(self):
+        cfg = self.config()
+        self.run_main("-c", cfg, "config", "set", "interval", "30min")
+        self.timer.assert_called_once_with(1800)
+        self.assertEqual(fw.Config(cfg).interval, 1800)
+        self.run_main("-c", cfg, "config", "reset", "interval")
+        self.timer.assert_called_with(3600)
+        self.assertEqual(self.run_main("-c", cfg, "config", "set", "interval", "1min")[0], 1)
+
+    def test_url_change_downloads(self):
+        cfg = self.config()
+        other = os.path.join(self.dir, "other.txt")
+        self.write(other, "5.6.7.8\n")
+        b = FakeBackend()
+        self.run_main("-c", cfg, "config", "set", "url", other, backend=b)
+        self.assertEqual(b.applied[-1], {net("5.6.7.8/32")})
+
+    def test_show(self):
+        cfg = self.config("block = web\n")
+        _, out, _ = self.run_main("-c", cfg, "config", "show")
+        self.assertRegex(out, r"\* block +?= web ")
+        self.assertRegex(out, r"   action +?= drop ")
+        self.assertIn("[log]", out)
+
+    def test_set_fixes_broken_config(self):
+        cfg = self.config("block = mail\n")
+        code, _, err = self.run_main("-c", cfg, "config", "set", "block", "both")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fw.Config(cfg).block, "both")
+
+    def test_block_shortcut(self):
+        cfg = self.config()
+        b = FakeBackend()
+        self.run_main("-c", cfg, "sync", backend=b)
+        _, out, _ = self.run_main("-c", cfg, "block", "both", "--ssh-ports", "2222", backend=b)
+        c = fw.Config(cfg)
+        self.assertEqual((c.block, c.ports), ("both", [80, 443, 2222]))
+        self.assertEqual(out.count("Now "), 1)   # applied once, at the end
+        _, out, _ = self.run_main("-c", cfg, "block")
+        self.assertIn("TCP ports 80, 443, 2222", out)
+        self.run_main("-c", cfg, "block", "--web-ports", "443")
+        self.assertEqual(fw.Config(cfg).ports, [443, 2222])
+
+    def test_allow_add_remove_list(self):
+        cfg = self.config()
+        b = FakeBackend()
+        self.run_main("-c", cfg, "sync", backend=b)
+        self.assertIn(net("45.194.92.12/32"), b.applied[-1])
+
+        code, out, _ = self.run_main("-c", cfg, "allow", "add", "45.194.92.12", "-m", "my  office",
+                                     backend=b)
+        self.assertEqual(code, 0)
+        self.assertIn("(+0 -1)", out)
+        self.assertNotIn(net("45.194.92.12/32"), b.applied[-1])
+        self.assertEqual(self.text(self.allow), "45.194.92.12  # my office\n")
+        self.assertIn("unblocked 45.194.92.12", self.read_log())
+
+        _, out, _ = self.run_main("-c", cfg, "allow", "add", "45.194.92.12")
+        self.assertIn("already allowed", out)
+        _, out, _ = self.run_main("-c", cfg, "allow", "list")
+        self.assertIn("45.194.92.12  # my office", out)
+
+        code, out, _ = self.run_main("-c", cfg, "allow", "remove", "45.194.92.12", backend=b)
+        self.assertEqual(code, 0)
+        self.assertIn("(+1 -0)", out)
+        self.assertEqual(self.text(self.allow), "")
+        code, _, err = self.run_main("-c", cfg, "allow", "remove", "45.194.92.12")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.run_main("-c", cfg, "allow", "add", "nope")[0], 1)
+
+    def test_health_uses_interval(self):
+        state = {"checked_at": "2020-01-01 00:00:00 UTC", "blocked": []}
+        recent = (fw.datetime.datetime.now(fw.datetime.timezone.utc)
+                  - fw.datetime.timedelta(hours=20)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        state["checked_at"] = recent
+        self.assertIn("no sync for", fw.health(state, 0, 0, 3600))
+        self.assertTrue(fw.health(state, 0, 0, 86400).startswith("OK"))
 
 
 if __name__ == "__main__":
