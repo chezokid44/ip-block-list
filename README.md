@@ -53,7 +53,9 @@ It downloads the list every hour, blocks new IPs as they are added, keeps
 the blocks across reboots, and never blocks your allowlist or private
 addresses. You can block listed IPs from everything, or only from SSH, only
 from websites, or both (`block = all | ssh | web | both` in
-`/etc/ip-blocklist-firewall/config.ini`). See [firewall/README.md](firewall/README.md).
+`/etc/ip-blocklist-firewall/config.ini`). To check it's working, run
+`sudo ip-blocklist-firewall status`, and `sudo ip-blocklist-firewall log` to
+see what it has blocked. See [firewall/README.md](firewall/README.md).
 
 To set up the firewall by hand instead, use one of the examples below.
 

@@ -9,6 +9,8 @@ Commands:
             downloading (runs at boot, before the network comes up)
   status    show the backend, how many IPs are blocked, and the last sync
   check IP  say whether an IP is blocked, allowed, or not listed
+  log       show what each sync blocked and unblocked (--drops: packets
+            dropped from listed IPs; -f: keep watching)
   remove    take the blocklist rules and sets out of the firewall
   update    install the newest ip-blocklist-firewall release from GitHub
 
@@ -66,6 +68,13 @@ DEFAULTS = {
     "state": {
         "directory": "/var/lib/ip-blocklist-firewall",
     },
+    "log": {
+        # What each sync did: IPs blocked and unblocked, and errors.
+        "file": "/var/log/ip-blocklist-firewall.log",
+        # Write up to this many dropped packets a minute to the kernel log
+        # (shown by `ip-blocklist-firewall log --drops`). 0 = off.
+        "drops_per_minute": "10",
+    },
 }
 
 # Names used in the firewall. Kept short: ipset names max 31 characters.
@@ -73,6 +82,7 @@ NFT_TABLE = "ip_blocklist"
 IPSET4 = "ip-blocklist4"
 IPSET6 = "ip-blocklist6"
 IPT_CHAIN = "IP-BLOCKLIST"
+IPT_DROP_CHAIN = "IP-BLOCKLIST-DROP"
 
 
 class Error(Exception):
@@ -113,6 +123,10 @@ class Config:
         self.allowlist_files = cp.get("firewall", "allowlist").split()
         self.max_entries = cp.getint("firewall", "max_entries")
         self.state_dir = cp.get("state", "directory").strip()
+        self.log_file = cp.get("log", "file").strip()
+        self.log_drops = cp.getint("log", "drops_per_minute")
+        if not 0 <= self.log_drops <= 10000:
+            raise Error("[log] drops_per_minute must be between 0 and 10000")
 
     @property
     def cache_file(self):
@@ -187,6 +201,17 @@ def parse_blocklist(text):
     return nets, bad
 
 
+def parse_reasons(text):
+    """{ip text: reason} from the '# reason' after each IP, where there is one."""
+    reasons = {}
+    for line in (text or "").splitlines():
+        ip, sep, reason = line.partition("#")
+        net = parse_network(ip.split()[0]) if ip.split() else None
+        if net is not None and reason.strip():
+            reasons[net_text(net)] = reason.strip()
+    return reasons
+
+
 def read_allowlist(paths):
     nets = []
     for path in paths:
@@ -210,7 +235,8 @@ def read_allowlist(paths):
 
 
 def filter_networks(nets, allow):
-    """Drop never-blocked and allowlisted entries. Returns (kept, skipped)."""
+    """Drop never-blocked and allowlisted entries, and entries already covered
+    by a bigger range on the list. Returns (kept, skipped)."""
     kept, skipped = set(), 0
     for net in nets:
         if never_block(net) or any(
@@ -218,6 +244,10 @@ def filter_networks(nets, allow):
             skipped += 1
         else:
             kept.add(net)
+    ranges = [n for n in kept if n.prefixlen < n.max_prefixlen]
+    if ranges:
+        kept = {n for n in kept if not any(
+            r != n and r.version == n.version and n.subnet_of(r) for r in ranges)}
     return kept, skipped
 
 
@@ -280,8 +310,11 @@ def have(cmd):
 
 # ---------------------------------------------------------------- backends
 
+LOG_PREFIX = "ip-blocklist drop: "
+
+
 def iptables_rules(tool, chain):
-    """Rules in a built-in chain, as argument lists without '-A CHAIN'."""
+    """Rules in a chain, as argument lists without '-A CHAIN'."""
     r = run([tool, "-w", "-S", chain], check=False)
     out = []
     for line in r.stdout.splitlines():
@@ -290,20 +323,44 @@ def iptables_rules(tool, chain):
     return out
 
 
-def sync_jump_rules(tool, chain, wanted, mine):
-    """Make `chain` hold exactly one rule `wanted` of ours (at the top), and
-    no other rule for which mine(rule) is true. When the rule is already
-    there it is left alone, so blocking never stops for a moment."""
+def sync_rules(tool, chain, wanted, mine):
+    """Make the rules of ours in `chain` (those for which mine(rule) is true)
+    be exactly `wanted`, in order, at the top. When they already are, nothing
+    is touched, so blocking never stops for a moment and packet counters
+    keep counting. Otherwise the new rules go in first and the old ones come
+    out after."""
     rules = iptables_rules(tool, chain)
-    if wanted is not None and wanted not in rules:
-        run([tool, "-w", "-I", chain, "1"] + wanted)
-        rules = [wanted] + rules
-    kept = False
-    for rule in rules:
-        if rule == wanted and not kept:
-            kept = True
-        elif mine(rule):
-            run([tool, "-w", "-D", chain] + rule, check=False)
+    ours = [r for r in rules if mine(r)]
+    if ours == wanted and rules[:len(wanted)] == wanted:
+        return
+    for rule in reversed(wanted):
+        run([tool, "-w", "-I", chain, "1"] + rule)
+    # Delete the old ones by position, bottom up, so the new copies stay.
+    rules = iptables_rules(tool, chain)
+    for i in range(len(rules) - 1, len(wanted) - 1, -1):
+        if mine(rules[i]):
+            run([tool, "-w", "-D", chain, str(i + 1)], check=False)
+
+
+def iptables_counters(tool, chain, pick):
+    """Sum the packet counters of the rules in `chain` for which pick(rule)."""
+    r = run([tool, "-w", "-S", chain, "-v"], check=False)
+    if r.returncode != 0:
+        return None
+    total = 0
+    for line in r.stdout.splitlines():
+        if not line.startswith(f"-A {chain} "):
+            continue
+        words = shlex.split(line)
+        if "-c" in words:
+            i = words.index("-c")
+            packets = int(words[i + 1])
+            del words[i:i + 3]
+        else:
+            packets = 0
+        if pick(words[2:]):
+            total += packets
+    return total
 
 
 def target_args(action, tool):
@@ -313,6 +370,12 @@ def target_args(action, tool):
         return ["-j", "DROP"]
     with_ = "icmp6-port-unreachable" if tool.startswith("ip6") else "icmp-port-unreachable"
     return ["-j", "REJECT", "--reject-with", with_]
+
+
+def log_args(rate):
+    """iptables arguments for a rate-limited LOG rule, as -S prints them."""
+    return ["-m", "limit", "--limit", f"{rate}/min", "-j", "LOG",
+            "--log-prefix", LOG_PREFIX, "--log-level", "6"]
 
 
 def port_match(ports):
@@ -325,19 +388,33 @@ def port_match(ports):
 
 
 class Nftables:
-    """One table, inet ip_blocklist, with v4/v6 sets and an input chain.
-    The whole table is replaced in one nft transaction, so the firewall never
-    sees a half-loaded list. Other tables are not touched."""
+    """One table, inet ip_blocklist, with v4/v6 sets and input/forward chains.
+    The first load builds the table in one nft transaction. After that only
+    the IPs that changed are added or deleted (again in one transaction), so
+    the drop counters keep counting. Other tables are not touched."""
     name = "nftables"
 
-    def __init__(self, action, ports=None):
+    def __init__(self, action, ports=None, log_rate=0):
         self.action = action
         self.ports = ports
+        self.log_rate = log_rate
+
+    def _rules(self, family, setname, match):
+        verdict = "drop" if self.action == "drop" else "reject"
+        out = []
+        if self.log_rate:
+            out.append(f"    {family} saddr @{setname} {match}limit rate {self.log_rate}/minute "
+                       f'log prefix "{LOG_PREFIX}" level info')
+        out.append(f"    {family} saddr @{setname} {match}counter {verdict}")
+        return out
+
+    def signature(self):
+        """Changes when the rules (not the IPs) need to change."""
+        return f"{self.action}|{self.ports}|{self.log_rate}"
 
     def script(self, nets):
         v4 = [net_text(n) for n in sorted(nets, key=sort_key) if n.version == 4]
         v6 = [net_text(n) for n in sorted(nets, key=sort_key) if n.version == 6]
-        verdict = "drop" if self.action == "drop" else "reject"
         if self.ports is None:
             match = ""
         else:
@@ -346,70 +423,118 @@ class Nftables:
             f"table inet {NFT_TABLE}",          # make sure it exists ...
             f"delete table inet {NFT_TABLE}",   # ... so this can't fail
             f"table inet {NFT_TABLE} {{",
+            f'  comment "{self.signature()}"',
         ]
         for name, kind, items in (("v4", "ipv4_addr", v4), ("v6", "ipv6_addr", v6)):
             out.append(f"  set {name} {{")
             out.append(f"    type {kind}")
             out.append("    flags interval")
-            out.append("    auto-merge")
             if items:
                 out.append("    elements = {")
                 for i in range(0, len(items), 500):
                     out.append("      " + ", ".join(items[i:i + 500]) + ",")
                 out.append("    }")
             out.append("  }")
-        out += [
-            "  chain input {",
-            "    type filter hook input priority filter - 10; policy accept;",
-            f"    ip saddr @v4 {match}{verdict}",
-            f"    ip6 saddr @v6 {match}{verdict}",
-            "  }",
-        ]
+        out += ["  chain input {",
+                "    type filter hook input priority filter - 10; policy accept;"]
+        out += self._rules("ip", "v4", match) + self._rules("ip6", "v6", match)
+        out.append("  }")
         if self.ports is None:
             # Also traffic passed on to containers or VMs (Docker etc.).
-            out += [
-                "  chain forward {",
-                "    type filter hook forward priority filter - 10; policy accept;",
-                f"    ip saddr @v4 {verdict}",
-                f"    ip6 saddr @v6 {verdict}",
-                "  }",
-            ]
+            out += ["  chain forward {",
+                    "    type filter hook forward priority filter - 10; policy accept;"]
+            out += self._rules("ip", "v4", "") + self._rules("ip6", "v6", "")
+            out.append("  }")
         out.append("}")
         return "\n".join(out) + "\n"
 
+    def _list_table(self):
+        r = run(["nft", "-j", "list", "table", "inet", NFT_TABLE], check=False)
+        if r.returncode != 0:
+            return None
+        try:
+            return json.loads(r.stdout).get("nftables", [])
+        except ValueError:
+            return None
+
+    def loaded(self):
+        """The networks in the sets now, or None if the table is missing, was
+        built with other settings, or holds something we can't read."""
+        items = self._list_table()
+        if items is None:
+            return None
+        nets = set()
+        for item in items:
+            t = item.get("table")
+            if t and t.get("name") == NFT_TABLE and t.get("comment") != self.signature():
+                return None
+            s = item.get("set")
+            if not s or s.get("table") != NFT_TABLE:
+                continue
+            for e in s.get("elem", []):
+                if isinstance(e, dict) and "elem" in e:
+                    e = e["elem"].get("val")
+                if isinstance(e, str):
+                    nets.add(ipaddress.ip_network(e))
+                elif isinstance(e, dict) and "prefix" in e:
+                    p = e["prefix"]
+                    nets.add(ipaddress.ip_network(f"{p['addr']}/{p['len']}"))
+                else:
+                    return None   # a range: rebuild rather than guess
+        return nets
+
     def apply(self, nets, maxelem=None):
-        run(["nft", "-f", "-"], self.script(nets))
+        current = self.loaded()
+        if current is not None:
+            add, delete = nets - current, current - nets
+            if not add and not delete:
+                return
+            lines = []
+            for verb, group in (("delete", delete), ("add", add)):
+                for version, setname in ((4, "v4"), (6, "v6")):
+                    items = [net_text(n) for n in sorted(group, key=sort_key)
+                             if n.version == version]
+                    for i in range(0, len(items), 500):
+                        lines.append(f"{verb} element inet {NFT_TABLE} {setname} "
+                                     "{ " + ", ".join(items[i:i + 500]) + " }")
+            if run(["nft", "-f", "-"], "\n".join(lines) + "\n", check=False).returncode == 0:
+                return
+        script = self.script(nets)
+        if run(["nft", "-f", "-"], script, check=False).returncode != 0:
+            # nft before 0.9.7 has no table comments. Load without one (the
+            # table is then rebuilt at every sync, which resets the counters).
+            run(["nft", "-f", "-"], re.sub(r'(?m)^  comment ".*"\n', "", script))
 
     def remove(self):
         run(["nft", "-f", "-"],
             f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n")
 
     def count(self):
-        r = run(["nft", "-j", "list", "table", "inet", NFT_TABLE], check=False)
-        if r.returncode != 0:
+        nets = self.loaded()
+        return None if nets is None else len(nets)
+
+    def dropped(self):
+        items = self._list_table()
+        if items is None:
             return None
         total = 0
-        for item in json.loads(r.stdout).get("nftables", []):
-            s = item.get("set")
-            for e in (s or {}).get("elem", []):
-                e = e.get("elem", {}).get("val", e) if isinstance(e, dict) else e
-                if isinstance(e, dict) and "range" in e:
-                    # auto-merge joins neighbouring IPs into one range
-                    a, b = (ipaddress.ip_address(x) for x in e["range"])
-                    total += int(b) - int(a) + 1
-                else:
-                    total += 1
+        for item in items:
+            rule = item.get("rule")
+            for expr in (rule or {}).get("expr", []):
+                if "counter" in expr:
+                    total += expr["counter"].get("packets", 0)
         return total
 
 
 class Ipset:
-    """ipset hash:net sets, filled under a new name and swapped in, with one
-    iptables/ip6tables rule each pointing at them."""
+    """ipset hash:net sets, filled under a new name and swapped in, with
+    iptables/ip6tables rules pointing at them."""
     name = "ipset"
 
-    def __init__(self, action, ports=None):
+    def __init__(self, action, ports=None, log_rate=0):
         self.action = action
         self.ports = ports
+        self.log_rate = log_rate
 
     def restore_text(self, nets, maxelem):
         lines = []
@@ -426,9 +551,13 @@ class Ipset:
             lines.append(f"destroy {new}")
         return "\n".join(lines) + "\n"
 
-    def rule(self, tool, setname):
-        return port_match(self.ports) + [
-            "-m", "set", "--match-set", setname, "src"] + target_args(self.action, tool)
+    def rules(self, tool, setname, ports):
+        match = port_match(ports) + ["-m", "set", "--match-set", setname, "src"]
+        out = []
+        if self.log_rate:
+            out.append(match + log_args(self.log_rate))
+        out.append(match + target_args(self.action, tool))
+        return out
 
     def _tools(self):
         return [(t, s) for t, s in (("iptables", IPSET4), ("ip6tables", IPSET6)) if have(t)]
@@ -437,14 +566,14 @@ class Ipset:
         run(["ipset", "restore"], self.restore_text(nets, max(65536, maxelem)))
         for tool, setname in self._tools():
             mine = lambda r, s=setname: s in r
-            sync_jump_rules(tool, "INPUT", self.rule(tool, setname), mine)
-            sync_jump_rules(tool, "FORWARD",
-                            self.rule(tool, setname) if self.ports is None else None, mine)
+            sync_rules(tool, "INPUT", self.rules(tool, setname, self.ports), mine)
+            sync_rules(tool, "FORWARD",
+                       self.rules(tool, setname, None) if self.ports is None else [], mine)
 
     def remove(self):
         for tool, setname in self._tools():
             for chain in ("INPUT", "FORWARD"):
-                sync_jump_rules(tool, chain, None, lambda r, s=setname: s in r)
+                sync_rules(tool, chain, [], lambda r, s=setname: s in r)
         for setname in (IPSET4, IPSET6):
             run(["ipset", "destroy", setname], check=False)
 
@@ -459,23 +588,35 @@ class Ipset:
             total += int(m.group(1)) if m else 0
         return total if found else None
 
+    def dropped(self):
+        total, found = 0, False
+        for tool, setname in self._tools():
+            for chain in ("INPUT", "FORWARD"):
+                n = iptables_counters(tool, chain,
+                                      lambda r, s=setname: s in r and "LOG" not in r)
+                if n is not None:
+                    found = True
+                    total += n
+        return total if found else None
+
 
 class Iptables:
     """Plain iptables/ip6tables, for machines without nft or ipset: one rule
     per IP in an IP-BLOCKLIST chain, replaced in one iptables-restore call.
+    Listed IPs jump to IP-BLOCKLIST-DROP, which logs, counts and drops.
     Fine for a few thousand IPs; use nftables or ipset beyond that."""
     name = "iptables"
 
-    def __init__(self, action, ports=None):
+    def __init__(self, action, ports=None, log_rate=0):
         self.action = action
         self.ports = ports
+        self.log_rate = log_rate
 
     def restore_text(self, nets, version):
-        target = " ".join(target_args(self.action, "iptables" if version == 4 else "ip6tables"))
         lines = ["*filter", f":{IPT_CHAIN} - [0:0]", f"-F {IPT_CHAIN}"]
         for n in sorted(nets, key=sort_key):
             if n.version == version:
-                lines.append(f"-A {IPT_CHAIN} -s {n} {target}")
+                lines.append(f"-A {IPT_CHAIN} -s {n} -j {IPT_DROP_CHAIN}")
         lines.append("COMMIT")
         return "\n".join(lines) + "\n"
 
@@ -486,19 +627,26 @@ class Iptables:
     def jump(self):
         return port_match(self.ports) + ["-j", IPT_CHAIN]
 
+    def drop_rules(self, tool):
+        out = [log_args(self.log_rate)] if self.log_rate else []
+        return out + [target_args(self.action, tool)]
+
     def apply(self, nets, maxelem=None):
         mine = lambda r: IPT_CHAIN in r
         for tool, version in self._tools():
+            run([tool, "-w", "-N", IPT_DROP_CHAIN], check=False)
+            sync_rules(tool, IPT_DROP_CHAIN, self.drop_rules(tool), lambda r: True)
             run([f"{tool}-restore", "-w", "--noflush"], self.restore_text(nets, version))
-            sync_jump_rules(tool, "INPUT", self.jump(), mine)
-            sync_jump_rules(tool, "FORWARD", self.jump() if self.ports is None else None, mine)
+            sync_rules(tool, "INPUT", [self.jump()], mine)
+            sync_rules(tool, "FORWARD", [self.jump()] if self.ports is None else [], mine)
 
     def remove(self):
         for tool, _ in self._tools():
             for chain in ("INPUT", "FORWARD"):
-                sync_jump_rules(tool, chain, None, lambda r: IPT_CHAIN in r)
-            run([tool, "-w", "-F", IPT_CHAIN], check=False)
-            run([tool, "-w", "-X", IPT_CHAIN], check=False)
+                sync_rules(tool, chain, [], lambda r: IPT_CHAIN in r)
+            for chain in (IPT_CHAIN, IPT_DROP_CHAIN):
+                run([tool, "-w", "-F", chain], check=False)
+                run([tool, "-w", "-X", chain], check=False)
 
     def count(self):
         total, found = 0, False
@@ -508,6 +656,15 @@ class Iptables:
                 continue
             found = True
             total += sum(1 for l in r.stdout.splitlines() if l.startswith("-A "))
+        return total if found else None
+
+    def dropped(self):
+        total, found = 0, False
+        for tool, _ in self._tools():
+            n = iptables_counters(tool, IPT_DROP_CHAIN, lambda r: "LOG" not in r)
+            if n is not None:
+                found = True
+                total += n
         return total if found else None
 
 
@@ -532,7 +689,7 @@ def pick_backend(cfg):
 
 
 def make_backend(name, cfg):
-    return {"nftables": Nftables, "ipset": Ipset, "iptables": Iptables}[name](cfg.action, cfg.ports)
+    return {"nftables": Nftables, "ipset": Ipset, "iptables": Iptables}[name](cfg.action, cfg.ports, cfg.log_drops)
 
 
 # ---------------------------------------------------------------- state
@@ -597,6 +754,49 @@ def now_text():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+# ---------------------------------------------------------------- activity log
+
+MAX_IPS_LOGGED = 200   # per sync, so a first sync of a huge list stays readable
+
+
+def log_lines(cfg, lines):
+    """Append lines to the activity log, each with the time in front."""
+    if not cfg.log_file or not lines:
+        return
+    stamp = now_text()
+    try:
+        os.makedirs(os.path.dirname(cfg.log_file) or ".", exist_ok=True)
+        fd = os.open(cfg.log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(f"{stamp} {line}\n")
+    except OSError as e:
+        print(f"warning: cannot write {cfg.log_file}: {e.strerror}", file=sys.stderr)
+
+
+def change_lines(new, old, reasons):
+    """'blocked IP (reason)' and 'unblocked IP' lines for what changed."""
+    out = []
+    for verb, group in (("blocked", new - old), ("unblocked", old - new)):
+        items = sorted(group, key=lambda t: sort_key(parse_network(t)))
+        for t in items[:MAX_IPS_LOGGED]:
+            reason = reasons.get(t) if verb == "blocked" else None
+            out.append(f"{verb} {t}" + (f" ({reason})" if reason else ""))
+        if len(items) > MAX_IPS_LOGGED:
+            out.append(f"... and {len(items) - MAX_IPS_LOGGED} more {verb}")
+    return out
+
+
+def dropped_text(backend):
+    try:
+        n = backend.dropped()
+    except (Error, ValueError, KeyError):
+        n = None
+    if n is None:
+        return ""
+    return f", {n} packet{'' if n == 1 else 's'} dropped so far"
+
+
 # ---------------------------------------------------------------- commands
 
 def apply_text(cfg, backend, text, state):
@@ -641,6 +841,7 @@ def cmd_sync(cfg, args):
         if cached is None:
             raise
         print(f"{e}. Keeping the last good list.", file=sys.stderr)
+        log_lines(cfg, [f"WARNING {e}. Keeping the last good list."])
         status, text, new_etag = None, None, etag
 
     if status == 200:
@@ -658,6 +859,7 @@ def cmd_sync(cfg, args):
                 raise Error(msg + " Not applied. Use --force to apply it anyway.")
             print(msg + " Keeping the last good list (use --force to apply it).",
                   file=sys.stderr)
+            log_lines(cfg, [f"WARNING {msg} Keeping the last good list."])
         else:
             write_atomic(cfg.cache_file, text)
             cached = text
@@ -671,11 +873,15 @@ def cmd_sync(cfg, args):
     # Always re-apply, even when the list is unchanged: this puts the rules
     # back if something (a firewall reload) took them out.
     new, old, skipped = apply_text(cfg, backend, cached, state)
+    state.pop("last_error", None)
     save_state(cfg, state)
     added, removed = len(new - old), len(old - new)
-    print(f"{len(new)} IPs blocked on {describe_scope(cfg.ports)} with "
-          f"{backend.name} (+{added} -{removed})"
-          + (f", {skipped} skipped by allowlist or as private" if skipped else ""))
+    summary = (f"{len(new)} IPs blocked on {describe_scope(cfg.ports)} with "
+               f"{backend.name} (+{added} -{removed})"
+               + (f", {skipped} skipped by allowlist or as private" if skipped else "")
+               + dropped_text(backend))
+    log_lines(cfg, change_lines(new, old, parse_reasons(cached)) + [f"sync: {summary}"])
+    print(summary)
     return 0
 
 
@@ -687,20 +893,56 @@ def cmd_restore(cfg, args):
     backend = pick_backend(cfg)
     state = load_state(cfg)
     new, _, _ = apply_text(cfg, backend, cached, state)
+    state.pop("last_error", None)
     save_state(cfg, state)
-    print(f"Restored {len(new)} blocked IPs on {describe_scope(cfg.ports)} "
-          f"with {backend.name}.")
+    summary = (f"Restored {len(new)} blocked IPs on {describe_scope(cfg.ports)} "
+               f"with {backend.name}.")
+    log_lines(cfg, [f"restore: {summary}"])
+    print(summary)
     return 0
+
+
+def parse_time(text):
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC").replace(
+            tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def health(state, live, dropped):
+    """One line saying whether the agent is working, and if not, why."""
+    if state.get("last_error"):
+        return f"PROBLEM: the last run failed: {state['last_error']}"
+    checked = parse_time(state.get("checked_at"))
+    if checked is None:
+        return "PROBLEM: no sync has run yet. Run: sudo ip-blocklist-firewall sync"
+    hours = (datetime.datetime.now(datetime.timezone.utc) - checked).total_seconds() / 3600
+    if hours > 3:
+        return (f"PROBLEM: no sync for {hours:.0f} hours. Check the timer: "
+                "systemctl status ip-blocklist-firewall.timer")
+    blocked = len(state.get("blocked", []))
+    if live is None:
+        return "PROBLEM: the blocklist is not in the firewall. Run: sudo ip-blocklist-firewall sync"
+    if live != blocked:
+        return (f"PROBLEM: the firewall holds {live} IPs but the list has {blocked}. "
+                "Run: sudo ip-blocklist-firewall sync")
+    return "OK: the firewall is blocking every IP on the list" + (
+        f" and has dropped {dropped} packets from them" if dropped else "")
 
 
 def cmd_status(cfg, args):
     state = load_state(cfg)
+    dropped = None
     try:
         backend = pick_backend(cfg)
         live = backend.count()
         name = backend.name
+        dropped = backend.dropped()
     except Error as e:
         name, live = f"none ({e})", None
+    print(health(state, live, dropped))
+    print()
     print(f"Version:          {VERSION}")
     print(f"List URL:         {cfg.url}")
     print(f"Backend:          {name}")
@@ -711,6 +953,69 @@ def cmd_status(cfg, args):
     print(f"Last download:    {state.get('downloaded_at', 'never')}")
     print(f"Last check:       {state.get('checked_at', 'never')}")
     print(f"Last applied:     {state.get('applied_at', 'never')}")
+    print(f"Packets dropped:  {'unknown' if dropped is None else dropped}"
+          " (since the rules were loaded or the machine started)")
+    print(f"Activity log:     {cfg.log_file or 'off'}   (ip-blocklist-firewall log)")
+    return 0
+
+
+def read_kernel_drops(limit):
+    """Recent dropped-packet lines from the kernel log, oldest first."""
+    if have("journalctl"):
+        r = run(["journalctl", "-k", "--no-pager", "-o", "short-iso", "-q",
+                 "-g", LOG_PREFIX.strip(), "-n", str(limit)], check=False)
+        if r.returncode == 0:
+            return [l for l in r.stdout.splitlines() if LOG_PREFIX.strip() in l]
+    lines = []
+    for path in ("/var/log/kern.log", "/var/log/syslog"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = [l.rstrip("\n") for l in f if LOG_PREFIX.strip() in l]
+            break
+        except OSError:
+            continue
+    return lines[-limit:]
+
+
+def format_drop(line, reasons):
+    """'TIME  SRC -> PROTO port DPT  (reason)' from a kernel LOG line."""
+    fields = dict(m.groups() for m in re.finditer(r"\b([A-Z]+)=(\S*)", line))
+    src = fields.get("SRC")
+    if not src:
+        return line
+    when = line.split()[0]
+    proto = fields.get("PROTO", "?")
+    port = f" port {fields['DPT']}" if "DPT" in fields else ""
+    reason = reasons.get(src)
+    return f"{when}  {src:<39} -> {proto}{port}" + (f"  ({reason})" if reason else "")
+
+
+def cmd_log(cfg, args):
+    if args.drops:
+        if not cfg.log_drops:
+            print("Logging of dropped packets is off ([log] drops_per_minute = 0).")
+            return 0
+        lines = read_kernel_drops(args.lines)
+        if not lines:
+            print("No dropped packets logged yet." + (
+                "" if os.geteuid() == 0 else " (Run with sudo to read the kernel log.)"))
+            return 0
+        reasons = parse_reasons(read_cache(cfg))
+        for line in lines:
+            print(format_drop(line, reasons))
+        print(f"\nAt most {cfg.log_drops} dropped packets a minute are logged; "
+              "`status` shows the full count.")
+        return 0
+    if not cfg.log_file:
+        raise Error("The activity log is off ([log] file is empty).")
+    if not os.path.exists(cfg.log_file):
+        print(f"{cfg.log_file} doesn't exist yet: no sync has run.")
+        return 0
+    if args.follow:
+        os.execvp("tail", ["tail", "-n", str(args.lines), "-F", cfg.log_file])
+    with open(cfg.log_file, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()[-args.lines:]
+    sys.stdout.write("".join(lines))
     return 0
 
 
@@ -747,6 +1052,7 @@ def cmd_remove(cfg, args):
     state = load_state(cfg)
     state.pop("blocked", None)
     state["applied_at"] = "removed " + now_text()
+    log_lines(cfg, ["remove: blocklist taken out of the firewall"])
     if os.path.isdir(cfg.state_dir):
         save_state(cfg, state)
     print("Blocklist rules removed from the firewall. The timer will add them "
@@ -823,6 +1129,11 @@ def main(argv=None):
     p = sub.add_parser("check", help="say whether an IP is blocked")
     p.add_argument("ip")
     sub.add_parser("remove", help="take the blocklist out of the firewall")
+    p = sub.add_parser("log", help="show what each sync blocked and unblocked")
+    p.add_argument("-n", "--lines", type=int, default=40, help="how many lines (default 40)")
+    p.add_argument("-f", "--follow", action="store_true", help="keep showing new lines")
+    p.add_argument("--drops", action="store_true",
+                   help="show recent packets dropped from listed IPs instead")
     p = sub.add_parser("update", help="install the newest release from GitHub")
     p.add_argument("--check", action="store_true", help="only say whether an update is available")
     p.add_argument("--force", action="store_true", help="reinstall even if up to date")
@@ -833,16 +1144,26 @@ def main(argv=None):
     if needs_root and os.geteuid() != 0 and not os.environ.get("IP_BLOCKLIST_FW_NO_ROOT"):
         print(f"Run this as root: sudo {PACKAGE} {args.command}", file=sys.stderr)
         return 1
+    cfg = None
     try:
         cfg = Config(args.config)
         func = {"sync": cmd_sync, "restore": cmd_restore, "status": cmd_status,
-                "check": cmd_check, "remove": cmd_remove, "update": cmd_update}[args.command]
+                "check": cmd_check, "remove": cmd_remove, "update": cmd_update,
+                "log": cmd_log}[args.command]
         if args.command in ("sync", "restore", "remove"):
             with Lock(cfg.lock_file):
                 return func(cfg, args)
         return func(cfg, args)
     except Error as e:
         print(f"error: {e}", file=sys.stderr)
+        if args.command in ("sync", "restore") and cfg is not None:
+            log_lines(cfg, [f"ERROR {args.command}: {e}"])
+            try:
+                state = load_state(cfg)
+                state["last_error"] = f"{now_text()}: {e}"
+                save_state(cfg, state)
+            except OSError:
+                pass
         return 1
 
 

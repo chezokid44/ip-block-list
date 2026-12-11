@@ -70,6 +70,7 @@ done
 install -d -m 0755 "$ROOT/etc/ip-blocklist-firewall"
 install -m 0644 "$FW/config.example.ini"    "$ROOT/etc/ip-blocklist-firewall/config.ini"
 install -m 0644 "$FW/allowlist.example.txt" "$ROOT/etc/ip-blocklist-firewall/allowlist.txt"
+install -D -m 0644 "$FW/logrotate" "$ROOT/etc/logrotate.d/ip-blocklist-firewall"
 DOC=$ROOT/usr/share/doc/ip-blocklist-firewall
 install -D -m 0644 "$FW/README.md" "$DOC/README.md"
 install -m 0644 "$TOP/LICENSE"     "$DOC/copyright"
