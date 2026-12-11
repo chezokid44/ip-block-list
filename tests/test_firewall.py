@@ -51,6 +51,8 @@ class FakeBackend:
 
 
 class Base(unittest.TestCase):
+    kernel_lines = []
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
@@ -87,7 +89,9 @@ class Base(unittest.TestCase):
     def run_main(self, *argv, backend=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch.object(fw, "pick_backend", return_value=backend or FakeBackend()):
+                mock.patch.object(fw, "pick_backend", return_value=backend or FakeBackend()), \
+                mock.patch.object(fw, "read_kernel_drops",
+                                  side_effect=lambda n: self.kernel_lines[-n:]):
             code = fw.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
@@ -432,8 +436,10 @@ class TestCommands(Base):
 
         code, out, _ = self.run_main("-c", cfg, "log", "-n", "2")
         self.assertEqual(code, 0)
-        self.assertEqual(len(out.splitlines()), 2)
-        self.assertIn("sync: 3 IPs", out.splitlines()[-1])
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("sync: 3 IPs", lines[1])
+        self.assertIn("log --drops", lines[3])
 
     def test_errors_logged_and_shown_in_status(self):
         os.unlink(self.list)
@@ -470,10 +476,56 @@ class TestCommands(Base):
         self.run_main("-c", cfg, "sync")
         line = ("2026-12-11T19:00:01+0000 web kernel: ip-blocklist drop: IN=eth0 OUT= "
                 "SRC=2.57.121.112 DST=203.0.113.1 PROTO=TCP SPT=1 DPT=22")
-        with mock.patch.object(fw, "read_kernel_drops", return_value=[line]):
-            _, out, _ = self.run_main("-c", cfg, "log", "--drops")
+        self.kernel_lines = [line]
+        _, out, _ = self.run_main("-c", cfg, "log", "--drops")
         self.assertIn("2.57.121.112", out)
         self.assertIn("TCP port 22  (SSH failed login)", out)
+
+    def test_status_shows_latest_blocked_connections(self):
+        cfg = self.config()
+        b = FakeBackend()
+        self.run_main("-c", cfg, "sync", backend=b)
+        self.kernel_lines = [
+            "2026-12-11T19:00:01+0000 web kernel: ip-blocklist drop: IN=eth0 OUT= "
+            "SRC=2.57.121.112 DST=203.0.113.1 PROTO=TCP SPT=1 DPT=22"]
+        with mock.patch.object(fw.os, "geteuid", return_value=0):
+            _, out, _ = self.run_main("-c", cfg, "status", backend=b)
+        self.assertIn("Latest blocked connections", out)
+        self.assertIn("2.57.121.112", out)
+        self.assertIn("(SSH failed login)", out)
+
+    def test_log_drops_explains_empty(self):
+        cfg = self.config()
+        b = FakeBackend()
+        self.run_main("-c", cfg, "sync", backend=b)
+        with mock.patch.object(fw.os, "geteuid", return_value=1000):
+            _, out, _ = self.run_main("-c", cfg, "log", "--drops", backend=b)
+        self.assertIn("Run it with sudo", out)
+        with mock.patch.object(fw.os, "geteuid", return_value=0), \
+                mock.patch.object(fw, "rules_have_logging", return_value=True), \
+                mock.patch.object(fw, "in_container", return_value=True):
+            _, out, _ = self.run_main("-c", cfg, "log", "--drops", backend=b)
+        self.assertIn("dropped 42 packets, but none of them are in the kernel log", out)
+        self.assertIn("nf_log_all_netns=1", out)
+        with mock.patch.object(fw.os, "geteuid", return_value=0), \
+                mock.patch.object(fw, "rules_have_logging", return_value=False):
+            _, out, _ = self.run_main("-c", cfg, "log", "--drops", backend=b)
+        self.assertIn("rules don't log", out)
+
+    def test_read_kernel_drops_falls_back_without_grep(self):
+        line = "2026-12-11T19:00:01+0000 web kernel: ip-blocklist drop: SRC=1.2.3.4 DPT=22"
+        calls = []
+
+        def fake_run(cmd, input_text=None, check=True):
+            calls.append(cmd)
+            if "-g" in cmd:
+                return fw.subprocess.CompletedProcess(cmd, 1, "", "no pattern support")
+            return fw.subprocess.CompletedProcess(cmd, 0, "other line\n" + line + "\n", "")
+
+        with mock.patch.object(fw, "run", fake_run), \
+                mock.patch.object(fw, "have", return_value=True):
+            self.assertEqual(fw.read_kernel_drops(5), [line])
+        self.assertEqual(len(calls), 2)
 
     def test_contained_entries_dropped(self):
         kept, _ = fw.filter_networks({net("45.194.92.0/24"), net("45.194.92.12/32"),

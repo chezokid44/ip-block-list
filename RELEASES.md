@@ -17,7 +17,8 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 
 | Version | Step | Commit |
 |---------|------|--------|
-| v1.7.0 | Firewall agent: change settings from the command line | merge of this PR |
+| v1.7.1 | Firewall agent: show blocked connections in status | merge of this PR |
+| v1.7.0 | Firewall agent: change settings from the command line | `826acc1` (merge of PR #5) |
 | v1.6.0 | Firewall agent: activity log and health check | `b760fa2` (merge of PR #4) |
 | v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | `ab5b64f` (merge of PR #2) |
 | v1.4.0 | Firewall agent: block the list on any server | `3e85f19` (merge of PR #1) |
@@ -30,6 +31,16 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.7.1: Firewall agent: show blocked connections in status
+
+- `sudo ip-blocklist-firewall status` now also lists the 5 latest blocked connections (IP, port and why the IP is listed).
+- `ip-blocklist-firewall log` ends with a pointer to `log --drops`, which lists the blocked connections. Plain `log` lists the IPs added and removed.
+- When `log --drops` finds nothing, it now says why: not run with sudo, nothing dropped yet, rules that don't log, or a container whose host doesn't pass on firewall log messages (with the setting to fix it).
+- `log --drops` now also finds the messages when `journalctl` has no search support, and falls back to `/var/log/messages` and `dmesg`.
+- The scanner (`ip-blocklist`) is unchanged apart from the version number.
+
+**Attach:** `ip-blocklist_1.7.1_all.deb`, `ip-blocklist_1.7.1_all.deb.sha256`, `ip-blocklist-firewall_1.7.1_all.deb`, `ip-blocklist-firewall_1.7.1_all.deb.sha256`.
 
 ## v1.7.0: Firewall agent: change settings from the command line
 
