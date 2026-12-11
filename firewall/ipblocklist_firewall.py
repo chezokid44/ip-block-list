@@ -12,6 +12,10 @@ Commands:
   log       show what each sync blocked and unblocked (--drops: packets
             dropped from listed IPs; -f: keep watching)
   remove    take the blocklist rules and sets out of the firewall
+  config    show or change settings: config show | get NAME |
+            set NAME VALUE | reset NAME (changes apply straight away)
+  block     what listed IPs are blocked from: block all | ssh | web | both
+  allow     IPs never blocked: allow list | add IP [-m NOTE] | remove IP
   update    install the newest ip-blocklist-firewall release from GitHub
 
 The firewall is made to match the list exactly: IPs added to the list are
@@ -34,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +53,8 @@ DEFAULT_URL = (f"https://raw.githubusercontent.com/{REPO}/main/"
 DEFAULTS = {
     "source": {
         "url": DEFAULT_URL,
+        # How often the timer syncs (change with: config set interval 30min).
+        "interval": "hourly",
         "timeout": "60",
         # A download with fewer IPs than this share of the last good list is
         # treated as broken (for example a truncated file) and not applied.
@@ -102,6 +109,7 @@ class Config:
                 raise Error(f"{path}: {e}")
         self.path = path
         self.url = cp.get("source", "url").strip()
+        self.interval = parse_interval(cp.get("source", "interval"))
         self.timeout = cp.getint("source", "timeout")
         self.min_keep_ratio = cp.getfloat("source", "min_keep_ratio")
         self.backend = cp.get("firewall", "backend").strip().lower()
@@ -703,13 +711,19 @@ def load_state(cfg):
 
 
 def write_atomic(path, text):
+    """Replace path with text in one step, keeping its permissions."""
+    path = os.path.abspath(path)
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except FileNotFoundError:
+        mode = 0o644
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -910,7 +924,7 @@ def parse_time(text):
         return None
 
 
-def health(state, live, dropped):
+def health(state, live, dropped, interval=3600):
     """One line saying whether the agent is working, and if not, why."""
     if state.get("last_error"):
         return f"PROBLEM: the last run failed: {state['last_error']}"
@@ -918,7 +932,7 @@ def health(state, live, dropped):
     if checked is None:
         return "PROBLEM: no sync has run yet. Run: sudo ip-blocklist-firewall sync"
     hours = (datetime.datetime.now(datetime.timezone.utc) - checked).total_seconds() / 3600
-    if hours > 3:
+    if hours * 3600 > max(3 * 3600, 2 * interval + 600):
         return (f"PROBLEM: no sync for {hours:.0f} hours. Check the timer: "
                 "systemctl status ip-blocklist-firewall.timer")
     blocked = len(state.get("blocked", []))
@@ -941,12 +955,17 @@ def cmd_status(cfg, args):
         dropped = backend.dropped()
     except Error as e:
         name, live = f"none ({e})", None
-    print(health(state, live, dropped))
+    print(health(state, live, dropped, cfg.interval))
     print()
     print(f"Version:          {VERSION}")
     print(f"List URL:         {cfg.url}")
     print(f"Backend:          {name}")
-    print(f"Blocking:         {describe_scope(cfg.ports)} ([firewall] block = {cfg.block})")
+    print(f"Blocking:         {describe_scope(cfg.ports)} (block = {cfg.block})")
+    every = {3600: "every hour", 86400: "every day"}.get(cfg.interval)
+    if every is None:
+        every = (f"every {cfg.interval // 3600} hours" if cfg.interval % 3600 == 0
+                 else f"every {cfg.interval // 60} minutes")
+    print(f"Sync:             {every}")
     print(f"Blocked in list:  {len(state.get('blocked', []))}")
     print(f"In firewall now:  {'not loaded' if live is None else live}")
     print(f"Skipped:          {state.get('skipped', 0)} (allowlist or private)")
@@ -1114,6 +1133,310 @@ def cmd_update(cfg, args):
     return 0
 
 
+# ---------------------------------------------------------------- config from the command line
+
+# What each setting means, for `config show` and the help text.
+SETTING_HELP = {
+    "url": "the list to follow",
+    "interval": "how often to sync: 15min, 30min, 2h, hourly, daily ...",
+    "timeout": "seconds before a download is given up",
+    "min_keep_ratio": "refuse a download with fewer IPs than this share of the last one",
+    "block": "what listed IPs are blocked from: all, ssh, web or both",
+    "ssh_ports": "ports blocked for block = ssh or both",
+    "web_ports": "ports blocked for block = web or both",
+    "backend": "auto, nftables, ipset or iptables",
+    "action": "drop (ignore silently) or reject (refuse straight away)",
+    "allowlist": "allowlist files (IPs never blocked)",
+    "max_entries": "refuse a list bigger than this",
+    "directory": "where the last good list is kept",
+    "file": "activity log file (empty = off)",
+    "drops_per_minute": "dropped packets written to the kernel log a minute (0 = off)",
+}
+TIMER_DROPIN = "/etc/systemd/system/ip-blocklist-firewall.timer.d/interval.conf"
+
+
+def setting_names():
+    """{key: section} for every setting, in display order."""
+    return {k: sec for sec, keys in DEFAULTS.items() for k in keys}
+
+
+def resolve_setting(name):
+    """'block' or 'firewall.block' -> ('firewall', 'block')."""
+    names = setting_names()
+    name = name.strip().lower().replace("-", "_")
+    if "." in name:
+        sec, key = name.split(".", 1)
+        if names.get(key) == sec:
+            return sec, key
+    elif name in names:
+        return names[name], name
+    raise Error(f"No setting called {name!r}. Settings: {', '.join(names)}")
+
+
+def parse_interval(text):
+    """'hourly', 'daily' or a duration like 30min / 2h -> seconds (hourly = 3600)."""
+    t = text.strip().lower().replace(" ", "")
+    if t in ("hourly", "daily"):
+        return {"hourly": 3600, "daily": 86400}[t]
+    m = re.fullmatch(r"(\d+)(m|min|mins|minutes?|h|hr|hours?|d|days?)", t)
+    if not m:
+        raise Error(f"interval: use something like 15min, 30min, 2h, hourly or daily, not {text!r}")
+    n, unit = int(m.group(1)), m.group(2)[0]
+    seconds = n * {"m": 60, "h": 3600, "d": 86400}[unit]
+    if not 300 <= seconds <= 7 * 86400:
+        raise Error("interval must be between 5min and 7 days")
+    return seconds
+
+
+def set_ini_value(text, section, key, value):
+    """Return text with key in [section] set to value (None removes it).
+    Comments, other settings and the layout are kept."""
+    lines = text.splitlines(keepends=True)
+    sec_re = re.compile(r"^\s*\[([^\]]+)\]")
+    key_re = re.compile(rf"^\s*{re.escape(key)}\s*[=:]", re.I)
+    current, sec_start, sec_end, found = None, None, None, None
+    for i, line in enumerate(lines):
+        m = sec_re.match(line)
+        if m:
+            if current == section and sec_end is None:
+                sec_end = i
+            current = m.group(1).strip()
+            if current == section and sec_start is None:
+                sec_start = i
+            continue
+        if current == section and found is None and key_re.match(line):
+            found = i
+    if sec_start is not None and sec_end is None:
+        sec_end = len(lines)
+    new_line = f"{key} = {value}\n" if value is not None else None
+    if found is not None:
+        end = found + 1   # also take continuation lines of a multi-line value
+        while end < len(lines) and lines[end][:1] in (" ", "\t") and lines[end].strip() \
+                and not lines[end].lstrip().startswith(("#", ";")):
+            end += 1
+        lines[found:end] = [new_line] if new_line else []
+    elif new_line is None:
+        pass
+    elif sec_start is not None:
+        at = sec_end
+        while at > sec_start + 1 and not lines[at - 1].strip():
+            at -= 1
+        lines.insert(at, new_line)
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        if lines and lines[-1].strip():
+            lines.append("\n")
+        lines += [f"[{section}]\n", new_line]
+    return "".join(lines)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def raw_settings(path):
+    """{(section, key): value} as written in the file (not defaults)."""
+    cp = configparser.ConfigParser()
+    try:
+        cp.read_string(read_text(path))
+    except configparser.Error as e:
+        raise Error(f"{path}: {e}")
+    return {(s, k): cp.get(s, k) for s in cp.sections() for k in cp[s]}
+
+
+def current_value(path, section, key):
+    written = raw_settings(path)
+    if (section, key) in written:
+        return written[(section, key)], False
+    return DEFAULTS[section][key], True
+
+
+def apply_timer_interval(seconds):
+    """Make the timer fire every `seconds` (hourly = the packaged default)."""
+    if seconds == 3600:
+        if os.path.exists(TIMER_DROPIN):
+            os.unlink(TIMER_DROPIN)
+    else:
+        write_atomic(TIMER_DROPIN, textwrap.dedent(f"""\
+            # Written by `ip-blocklist-firewall config set interval`. Don't edit.
+            [Timer]
+            OnCalendar=
+            OnUnitActiveSec={seconds}s
+            """))
+    if os.path.isdir("/run/systemd/system") and have("systemctl"):
+        run(["systemctl", "daemon-reload"], check=False)
+        run(["systemctl", "restart", "ip-blocklist-firewall.timer"], check=False)
+
+
+def cmd_config(cfg, args):
+    path = args.config
+    if args.action in (None, "show"):
+        written = raw_settings(path)
+        print(f"Settings in {path} (changed ones marked *):")
+        last = None
+        for key, sec in setting_names().items():
+            if sec != last:
+                print(f"\n[{sec}]")
+                last = sec
+            value = written.get((sec, key), DEFAULTS[sec][key])
+            mark = "*" if (sec, key) in written and written[(sec, key)] != DEFAULTS[sec][key] else " "
+            print(f" {mark} {key:<17}= {value:<28} # {SETTING_HELP.get(key, '')}")
+        print(f"\nChange one with: sudo {PACKAGE} config set NAME VALUE")
+        return 0
+    sec, key = resolve_setting(args.name)
+    if args.action == "get":
+        value, _ = current_value(path, sec, key)
+        print(value)
+        return 0
+
+    if os.geteuid() != 0 and not os.environ.get("IP_BLOCKLIST_FW_NO_ROOT"):
+        raise Error(f"Run this as root: sudo {PACKAGE} config {args.action} ...")
+    old_value, _ = current_value(path, sec, key)
+    if args.action == "set":
+        value = " ".join(args.value).strip()
+        if key in ("ssh_ports", "web_ports"):
+            value = " ".join(value.replace(",", " ").split())
+        if key == "block":
+            value = value.lower().replace(" ", "")
+    else:  # reset
+        value = None
+    text = read_text(path)
+    new_text = set_ini_value(text, sec, key, value)
+    # Check the whole new config before writing it.
+    fd, tmp = tempfile.mkstemp(prefix=".config-check-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        new_cfg = Config(tmp)
+    finally:
+        os.unlink(tmp)
+    new_value = value if value is not None else DEFAULTS[sec][key]
+    if new_text != text:
+        write_atomic(path, new_text)
+    if key == "interval":
+        apply_timer_interval(new_cfg.interval)
+    if new_value == old_value:
+        print(f"{key} is already {new_value}.")
+        return 0
+    print(f"{key}: {old_value} -> {new_value}")
+    log_lines(new_cfg, [f"config: {key} changed from {old_value!r} to {new_value!r}"])
+    if key == "interval":
+        print("The timer now uses the new interval.")
+        return 0
+    return apply_after_change(new_cfg, args, download=(key == "url"),
+                              rules=sec in ("firewall", "log"))
+
+
+def apply_after_change(cfg, args, download=False, rules=True):
+    """Put a settings change into effect straight away."""
+    if getattr(args, "no_apply", False) or not rules and not download:
+        if not download and not rules:
+            print("Takes effect at the next sync.")
+        return 0
+    if read_cache(cfg) is None and not download:
+        print("No list downloaded yet; it will be applied at the next sync.")
+        return 0
+    with Lock(cfg.lock_file):
+        if download:
+            return cmd_sync(cfg, argparse.Namespace(force=False))
+        backend = pick_backend(cfg)
+        state = load_state(cfg)
+        cached = read_cache(cfg)
+        new, old, skipped = apply_text(cfg, backend, cached, state)
+        save_state(cfg, state)
+        summary = (f"Now {len(new)} IPs blocked on {describe_scope(cfg.ports)} with "
+                   f"{backend.name} (+{len(new - old)} -{len(old - new)})")
+        log_lines(cfg, change_lines(new, old, parse_reasons(cached)) + [f"apply: {summary}"])
+        print(summary)
+        return 0
+
+
+def cmd_block(cfg, args):
+    """Shortcut for config set block / ssh_ports / web_ports."""
+    if args.mode is None and args.ssh_ports is None and args.web_ports is None:
+        print(f"Blocking listed IPs on {describe_scope(cfg.ports)} (block = {cfg.block}).")
+        return 0
+    rc = 0
+    for key, value in (("ssh_ports", args.ssh_ports), ("web_ports", args.web_ports),
+                       ("block", args.mode)):
+        if value is None:
+            continue
+        last = key == "block" or (key == "web_ports" and args.mode is None) or (
+            key == "ssh_ports" and args.mode is None and args.web_ports is None)
+        rc = cmd_config(cfg, argparse.Namespace(
+            config=args.config, action="set", name=key, value=[value],
+            no_apply=args.no_apply or not last))
+        if rc:
+            return rc
+    return rc
+
+
+def own_allowlist(cfg):
+    if not cfg.allowlist_files:
+        raise Error("No allowlist file is set ([firewall] allowlist).")
+    return cfg.allowlist_files[0]
+
+
+def cmd_allow(cfg, args):
+    if args.action in (None, "list"):
+        found = False
+        for path in cfg.allowlist_files:
+            lines = [l.rstrip("\n") for l in read_text(path).splitlines()
+                     if l.split("#", 1)[0].strip()]
+            if lines:
+                found = True
+                print(f"{path}:")
+                for l in lines:
+                    print(f"  {l}")
+        if not found:
+            print("The allowlist is empty. Add your own IP with: "
+                  f"sudo {PACKAGE} allow add IP")
+        print("Private addresses (10.x, 172.16-31.x, 192.168.x, loopback) are never blocked anyway.")
+        return 0
+
+    if os.geteuid() != 0 and not os.environ.get("IP_BLOCKLIST_FW_NO_ROOT"):
+        raise Error(f"Run this as root: sudo {PACKAGE} allow {args.action} ...")
+    path = own_allowlist(cfg)
+    net = parse_network(args.entry)
+    if net is None:
+        raise Error(f"Not an IP address or CIDR range: {args.entry}")
+    lines = read_text(path).splitlines(keepends=True)
+
+    def entry_of(line):
+        word = line.split("#", 1)[0].split()
+        return parse_network(word[0]) if word else None
+
+    if args.action == "add":
+        for a in read_allowlist(cfg.allowlist_files):
+            if a.version == net.version and net.subnet_of(a):
+                print(f"{net_text(net)} is already allowed (by {net_text(a)}).")
+                return 0
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        note = " ".join((args.note or "").split())
+        lines.append(net_text(net) + (f"  # {note}" if note else "") + "\n")
+        write_atomic(path, "".join(lines))
+        print(f"Added {net_text(net)} to {path}. It will never be blocked.")
+        log_lines(cfg, [f"config: allowlist add {net_text(net)}" + (f" ({note})" if note else "")])
+    else:
+        keep = [l for l in lines if entry_of(l) != net]
+        if len(keep) == len(lines):
+            others = [p for p in cfg.allowlist_files[1:]
+                      if any(entry_of(l) == net for l in read_text(p).splitlines())]
+            where = f" It is in {others[0]}; edit that file." if others else ""
+            raise Error(f"{net_text(net)} is not in {path} (only exact entries "
+                        f"can be removed).{where}")
+        write_atomic(path, "".join(keep))
+        print(f"Removed {net_text(net)} from {path}.")
+        log_lines(cfg, [f"config: allowlist remove {net_text(net)}"])
+    return apply_after_change(cfg, args)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog=PACKAGE, description=__doc__.split("\n\n")[0],
@@ -1134,6 +1457,31 @@ def main(argv=None):
     p.add_argument("-f", "--follow", action="store_true", help="keep showing new lines")
     p.add_argument("--drops", action="store_true",
                    help="show recent packets dropped from listed IPs instead")
+    p = sub.add_parser("config", help="show or change settings (config show | get | set | reset)")
+    csub = p.add_subparsers(dest="action")
+    csub.add_parser("show", help="show every setting and its value")
+    q = csub.add_parser("get", help="print one setting")
+    q.add_argument("name")
+    q = csub.add_parser("set", help="change a setting and apply it")
+    q.add_argument("name")
+    q.add_argument("value", nargs="+")
+    q.add_argument("--no-apply", action="store_true", help="only save; apply at the next sync")
+    q = csub.add_parser("reset", help="put a setting back to its default and apply it")
+    q.add_argument("name")
+    q.add_argument("--no-apply", action="store_true", help="only save; apply at the next sync")
+    p = sub.add_parser("block", help="choose what listed IPs are blocked from: all, ssh, web, both")
+    p.add_argument("mode", nargs="?", choices=["all", "ssh", "web", "both"])
+    p.add_argument("--ssh-ports", help="SSH ports, e.g. 22 or '22 2222'")
+    p.add_argument("--web-ports", help="web ports, e.g. '80 443'")
+    p.add_argument("--no-apply", action="store_true", help="only save; apply at the next sync")
+    p = sub.add_parser("allow", help="show or change the allowlist (IPs never blocked)")
+    asub = p.add_subparsers(dest="action")
+    asub.add_parser("list", help="show the allowlist")
+    q = asub.add_parser("add", help="never block an IP or CIDR range")
+    q.add_argument("entry")
+    q.add_argument("-m", "--note", help="a note saved next to it")
+    q = asub.add_parser("remove", help="take an entry off the allowlist")
+    q.add_argument("entry")
     p = sub.add_parser("update", help="install the newest release from GitHub")
     p.add_argument("--check", action="store_true", help="only say whether an update is available")
     p.add_argument("--force", action="store_true", help="reinstall even if up to date")
@@ -1146,10 +1494,17 @@ def main(argv=None):
         return 1
     cfg = None
     try:
-        cfg = Config(args.config)
+        try:
+            cfg = Config(args.config)
+        except Error as e:
+            if args.command != "config":
+                raise
+            # Let `config set/reset` fix a broken setting.
+            print(f"warning: {e}", file=sys.stderr)
         func = {"sync": cmd_sync, "restore": cmd_restore, "status": cmd_status,
                 "check": cmd_check, "remove": cmd_remove, "update": cmd_update,
-                "log": cmd_log}[args.command]
+                "log": cmd_log, "config": cmd_config, "block": cmd_block,
+                "allow": cmd_allow}[args.command]
         if args.command in ("sync", "restore", "remove"):
             with Lock(cfg.lock_file):
                 return func(cfg, args)

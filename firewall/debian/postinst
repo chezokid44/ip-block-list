@@ -17,10 +17,9 @@ every hour, and blocks the listed IPs on all ports.
 
   Is it working?       sudo ip-blocklist-firewall status
   What was blocked:    sudo ip-blocklist-firewall log
-  Block SSH/web only:  set "block = ssh", "web" or "both" in
-                       /etc/ip-blocklist-firewall/config.ini, then
-                       sudo ip-blocklist-firewall sync
-  Never block an IP:   add it to /etc/ip-blocklist-firewall/allowlist.txt
+  Block SSH/web only:  sudo ip-blocklist-firewall block ssh   (or web, both, all)
+  Never block an IP:   sudo ip-blocklist-firewall allow add YOUR.IP
+  All settings:        sudo ip-blocklist-firewall config show
 
 MSG
     fi

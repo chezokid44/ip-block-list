@@ -52,8 +52,8 @@ sudo apt install ./ip-blocklist-firewall_X.Y.Z_all.deb
 It downloads the list every hour, blocks new IPs as they are added, keeps
 the blocks across reboots, and never blocks your allowlist or private
 addresses. You can block listed IPs from everything, or only from SSH, only
-from websites, or both (`block = all | ssh | web | both` in
-`/etc/ip-blocklist-firewall/config.ini`). To check it's working, run
+from websites, or both (`sudo ip-blocklist-firewall block ssh`), and change
+any setting with `sudo ip-blocklist-firewall config set`. To check it's working, run
 `sudo ip-blocklist-firewall status`, and `sudo ip-blocklist-firewall log` to
 see what it has blocked. See [firewall/README.md](firewall/README.md).
 

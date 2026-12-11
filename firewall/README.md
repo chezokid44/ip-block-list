@@ -22,23 +22,71 @@ sudo ip-blocklist-firewall status
 ```
 
 Before or after installing, **add your own IP to the allowlist** so you can
-never lock yourself out: `/etc/ip-blocklist-firewall/allowlist.txt`, one IP or
-CIDR per line. Private addresses (192.168.x.x, 10.x.x.x and so on) are never
-blocked.
+never lock yourself out:
+
+```sh
+sudo ip-blocklist-firewall allow add 203.0.113.7 -m "home"
+```
+
+Private addresses (192.168.x.x, 10.x.x.x and so on) are never blocked.
 
 ## Block SSH, websites, or everything
 
-Set `block` in `/etc/ip-blocklist-firewall/config.ini`:
+```sh
+sudo ip-blocklist-firewall block ssh        # or: web, both, all
+sudo ip-blocklist-firewall block both --ssh-ports 2222 --web-ports "80 443"
+```
 
-| `block =` | Listed IPs are blocked from |
+| Mode | Listed IPs are blocked from |
 |-----------|-----------------------------|
 | `all` (default) | every port, including containers (Docker) |
 | `ssh`  | SSH only (`ssh_ports`, default `22`) |
 | `web`  | websites only (`web_ports`, default `80 443`) |
 | `both` | SSH and websites (`ssh_ports` + `web_ports`) |
 
-If SSH or your sites run on other ports, change `ssh_ports` or `web_ports`
-(space-separated). Then apply the change with `sudo ip-blocklist-firewall sync`.
+The change applies straight away. Run `ip-blocklist-firewall block` on its
+own to see the current mode.
+
+## Changing settings
+
+Every setting can be changed from the command line. Each value is checked
+before it is saved, comments in the file are kept, and the change applies
+straight away:
+
+```sh
+sudo ip-blocklist-firewall config show                 # every setting, changed ones marked *
+ip-blocklist-firewall config get block
+sudo ip-blocklist-firewall config set interval 30min   # sync every 30 minutes (5min to 7 days, hourly, daily)
+sudo ip-blocklist-firewall config set action reject
+sudo ip-blocklist-firewall config set drops_per_minute 0
+sudo ip-blocklist-firewall config reset interval       # back to the default
+```
+
+| Setting | Default | What it does |
+|---------|---------|--------------|
+| `block` | `all` | what listed IPs are blocked from: `all`, `ssh`, `web`, `both` |
+| `ssh_ports` | `22` | ports for `ssh` and `both` |
+| `web_ports` | `80 443` | ports for `web` and `both` |
+| `interval` | `hourly` | how often to sync |
+| `action` | `drop` | `drop` ignores the traffic; `reject` refuses it straight away |
+| `backend` | `auto` | `nftables`, `ipset` or `iptables` |
+| `url` | this repo's list | the list to follow |
+| `drops_per_minute` | `10` | dropped packets written to the kernel log a minute (0 = off) |
+| `file` | `/var/log/ip-blocklist-firewall.log` | activity log (empty = off) |
+| `timeout`, `min_keep_ratio`, `max_entries`, `allowlist`, `directory` | | see `config show` |
+
+The allowlist has its own commands:
+
+```sh
+sudo ip-blocklist-firewall allow add 203.0.113.7 -m "office"   # IP or CIDR range
+sudo ip-blocklist-firewall allow remove 203.0.113.7
+ip-blocklist-firewall allow list
+```
+
+Every change is written to the activity log. You can still edit
+`/etc/ip-blocklist-firewall/config.ini` by hand and then run
+`sudo ip-blocklist-firewall sync`, but set `interval` with `config set`, since
+that also updates the timer.
 
 ## Checking it works
 
@@ -85,6 +133,9 @@ monthly and a year is kept.
 | `sudo ip-blocklist-firewall log` | what each sync blocked and unblocked (`-n 100` for more lines, `-f` to keep watching) |
 | `sudo ip-blocklist-firewall log --drops` | recent packets dropped from listed IPs |
 | `ip-blocklist-firewall check IP` | whether an IP is blocked, allowed or not listed |
+| `sudo ip-blocklist-firewall config show \| get \| set \| reset` | see or change settings |
+| `sudo ip-blocklist-firewall block MODE` | block listed IPs from `all`, `ssh`, `web` or `both` |
+| `sudo ip-blocklist-firewall allow add \| remove \| list` | IPs that are never blocked |
 | `sudo ip-blocklist-firewall remove` | take the blocklist out of the firewall (stop the timer too, or it comes back) |
 | `sudo ip-blocklist-firewall update` | install the newest release from GitHub |
 
