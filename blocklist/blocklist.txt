@@ -1,26 +1,39 @@
 # IP blocklist: IPs with 3 or more failed logins or 404 errors
-# Entries: 22
-# Updated: 2026-12-11 00:16:07 UTC
+# Entries: 35
+# Updated: 2026-12-11 19:45:36 UTC
 # Format: IP # reason (ignore everything from '#' to the end of a line)
 2.57.121.112 # SSH failed login
 2.57.122.150 # SSH failed login
+8.159.155.137 # HTTP 404
 31.14.254.32 # HTTP 404
+34.92.142.68 # HTTP 404
+35.210.144.24 # HTTP 404
 35.210.208.132 # HTTP 404
 45.194.92.12 # HTTP 404
 77.90.185.243 # HTTP 404
 78.128.112.74 # SSH failed login, SSH watched user (root)
-80.94.92.234 # SSH failed login
+78.153.140.93 # HTTP 404
+80.94.92.234 # SSH failed login, SSH watched user (root)
 80.94.95.211 # HTTP 404
+85.155.15.188 # SSH failed login
 92.118.39.50 # SSH failed login
+92.118.39.56 # SSH watched user (root)
+92.118.39.64 # SSH watched user (root)
 92.118.39.71 # SSH failed login
 92.118.39.72 # SSH watched user (root)
 92.118.39.75 # SSH watched user (root)
 92.118.39.77 # SSH failed login
+92.118.39.78 # SSH failed login, SSH watched user (root)
 151.236.13.218 # HTTP 404
+158.51.96.38 # SSH watched user (root)
 167.99.207.13 # SSH failed login
-193.46.255.86 # SSH failed login
+193.32.162.84 # SSH watched user (root)
+193.46.255.86 # SSH failed login, SSH watched user (root)
 193.47.62.148 # SSH failed login
-195.178.110.227 # SSH failed login
-195.178.110.228 # SSH failed login
+195.178.110.26 # SSH failed login, SSH watched user (root)
+195.178.110.227 # SSH failed login, SSH watched user (root)
+195.178.110.228 # SSH failed login, SSH watched user (root)
 209.99.191.148 # SSH failed login, SSH watched user (root)
+213.166.84.43 # HTTP 404
+216.180.246.17 # HTTP 404
 216.180.246.222 # HTTP 404
