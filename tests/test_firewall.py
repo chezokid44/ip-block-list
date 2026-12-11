@@ -60,6 +60,10 @@ class Base(unittest.TestCase):
         self.allow = os.path.join(self.dir, "allow.txt")
         self.write(self.list, LIST)
         self.write(self.allow, "")
+        # Never touch the real systemd of the machine running the tests.
+        patcher = mock.patch.object(fw, "watcher_state", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -892,6 +896,7 @@ class TestUsernames(Base):
         states = iter(["inactive", "active"])
         cfg = self.config()
         with mock.patch.object(fw, "watcher_state", side_effect=lambda: next(states)), \
+                mock.patch.object(fw.os, "geteuid", return_value=0), \
                 mock.patch.object(fw, "run", return_value=fw.subprocess.CompletedProcess(
                     [], 0, "", "")) as run:
             code, out, err = self.run_main("-c", cfg, "sync")
