@@ -2,10 +2,22 @@
 
 Each step of the build is a release. The tag must point at the commit listed.
 
+## How to make a release
+
+On GitHub: **Releases > Draft a new release**, then for the version:
+
+1. **Tag:** type the version (for example `v1.5.0`) and choose **Create new tag on publish**. Under **Target**, pick the commit from the table below, not just `main`, if `main` has moved on since.
+2. **Title:** the heading of the version's section below, for example `v1.5.0: Real client IP behind Cloudflare, proxies and tunnels`.
+3. **Notes:** paste the section's text (everything under its heading, apart from the **Attach** line).
+4. **Files:** attach the files listed in the section's **Attach** line. Build them with `packaging/build-deb.sh VERSION` from that commit; they land in `dist/`.
+5. Publish. Make the newest version the **latest release**, because `ip-blocklist-update` and `ip-blocklist-firewall update` download from the latest release.
+
+Release versions in order (v1.4.0 before v1.5.0), so the newest ends up as the latest.
+
 | Version | Step | Commit |
 |---------|------|--------|
-| v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | latest `main` when released |
-| v1.4.0 | Firewall agent: block the list on any server | latest `main` when released |
+| v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | merge commit of PR #2 |
+| v1.4.0 | Firewall agent: block the list on any server | merge commit of PR #1 (`dce2c5c` before merging) |
 | v1.3.0 | Reason each IP is listed | latest `main` when released |
 | v1.2.0 | Watched SSH usernames | latest `main` when released |
 | v1.1.0 | List all IPs seen; manage the allowlist from the command line | latest `main` when released |
@@ -26,7 +38,9 @@ Each step of the build is a release. The tag must point at the commit listed.
 - Nothing changes until you set `[proxy]`. Your existing `/etc/ip-blocklist/config.ini` is kept on update, so add the section by hand (see `config.example.ini` in the repo).
 - The firewall agent (`ip-blocklist-firewall`) is unchanged apart from the version number.
 
-Update with `sudo ip-blocklist-update`. **Attach all four files from `dist/` to the release**: both `.deb` files and both `.sha256` files.
+Update with `sudo ip-blocklist-update`.
+
+**Attach:** `ip-blocklist_1.5.0_all.deb`, `ip-blocklist_1.5.0_all.deb.sha256`, `ip-blocklist-firewall_1.5.0_all.deb`, `ip-blocklist-firewall_1.5.0_all.deb.sha256`.
 
 ## v1.4.0: Firewall agent: block the list on any server
 
@@ -39,7 +53,7 @@ Update with `sudo ip-blocklist-update`. **Attach all four files from `dist/` to 
 - Commands: `ip-blocklist-firewall sync | status | check IP | remove | update`.
 - The scanner package (`ip-blocklist`) is unchanged apart from the version number.
 
-**Attach all four files from `dist/` to the release**: both `.deb` files and both `.sha256` files.
+**Attach:** `ip-blocklist_1.4.0_all.deb`, `ip-blocklist_1.4.0_all.deb.sha256`, `ip-blocklist-firewall_1.4.0_all.deb`, `ip-blocklist-firewall_1.4.0_all.deb.sha256`.
 
 ## v1.3.0: Reason each IP is listed
 
