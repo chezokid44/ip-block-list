@@ -15,7 +15,8 @@ if [ "$1" = configure ]; then
 ip-blocklist-firewall is installed. It downloads the blocklist now and then
 every hour, and blocks the listed IPs on all ports.
 
-  Status:              sudo ip-blocklist-firewall status
+  Is it working?       sudo ip-blocklist-firewall status
+  What was blocked:    sudo ip-blocklist-firewall log
   Block SSH/web only:  set "block = ssh", "web" or "both" in
                        /etc/ip-blocklist-firewall/config.ini, then
                        sudo ip-blocklist-firewall sync

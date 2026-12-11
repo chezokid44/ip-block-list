@@ -5,6 +5,7 @@ if [ -d /run/systemd/system ]; then
 fi
 if [ "$1" = purge ]; then
     rm -rf /var/lib/ip-blocklist-firewall
+    rm -f /var/log/ip-blocklist-firewall.log*
     rmdir /etc/ip-blocklist-firewall 2>/dev/null || true
 fi
 exit 0

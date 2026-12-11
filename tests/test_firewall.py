@@ -46,6 +46,9 @@ class FakeBackend:
     def count(self):
         return len(self.applied[-1]) if self.applied else None
 
+    def dropped(self):
+        return 42 if self.applied else None
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -70,6 +73,8 @@ class Base(unittest.TestCase):
             url = {self.list}
             [state]
             directory = {self.dir}/state
+            [log]
+            file = {self.dir}/activity.log
             [firewall]
             allowlist = {self.allow}
             """) + textwrap.dedent(extra))
@@ -154,19 +159,77 @@ class TestBackends(unittest.TestCase):
         s = fw.Nftables("drop").script(self.nets)
         self.assertIn("delete table inet ip_blocklist", s)
         self.assertIn("2.57.121.112, 45.194.92.0/24,", s)
-        self.assertIn("ip saddr @v4 drop", s)
-        self.assertIn("ip6 saddr @v6 drop", s)
+        self.assertIn("ip saddr @v4 counter drop", s)
+        self.assertIn("ip6 saddr @v6 counter drop", s)
         self.assertIn("chain forward", s)
+        self.assertNotIn(" log ", s)
+        self.assertNotIn("auto-merge", s)
 
-    def test_nft_ports(self):
-        s = fw.Nftables("reject", [22, 443]).script(self.nets)
-        self.assertIn("ip saddr @v4 tcp dport { 22, 443 } reject", s)
-        self.assertIn("ip6 saddr @v6 tcp dport { 22, 443 } reject", s)
+    def test_nft_ports_and_logging(self):
+        s = fw.Nftables("reject", [22, 443], 10).script(self.nets)
+        self.assertIn("ip saddr @v4 tcp dport { 22, 443 } counter reject", s)
+        self.assertIn("ip6 saddr @v6 tcp dport { 22, 443 } counter reject", s)
+        self.assertIn('ip saddr @v4 tcp dport { 22, 443 } limit rate 10/minute '
+                      'log prefix "ip-blocklist drop: " level info', s)
+        self.assertLess(s.index("log prefix"), s.index("counter reject"))
+        self.assertIn('comment "reject|[22, 443]|10"', s)
         self.assertNotIn("chain forward", s)
 
     def test_nft_empty_sets(self):
         s = fw.Nftables("drop").script(set())
         self.assertNotIn("elements", s)
+
+    def nft_fake(self, table_json, calls, fail_first_f=False):
+        def fake_run(cmd, input_text=None, check=True):
+            calls.append((cmd, input_text))
+            if cmd[:2] == ["nft", "-j"]:
+                if table_json is None:
+                    return fw.subprocess.CompletedProcess(cmd, 1, "", "No such file")
+                return fw.subprocess.CompletedProcess(cmd, 0, table_json, "")
+            return fw.subprocess.CompletedProcess(cmd, 0, "", "")
+        return fake_run
+
+    def table_json(self, comment, elems):
+        import json
+        return json.dumps({"nftables": [
+            {"table": {"family": "inet", "name": "ip_blocklist", "comment": comment}},
+            {"set": {"family": "inet", "name": "v4", "table": "ip_blocklist", "elem": elems}},
+            {"rule": {"chain": "input", "expr": [{"counter": {"packets": 7, "bytes": 420}},
+                                                 {"drop": None}]}},
+            {"rule": {"chain": "forward", "expr": [{"counter": {"packets": 2, "bytes": 80}}]}},
+        ]})
+
+    def test_nft_updates_only_changed_ips(self):
+        b = fw.Nftables("drop", None, 10)
+        calls = []
+        js = self.table_json(b.signature(), ["2.57.121.112", "1.2.3.4",
+                                             {"prefix": {"addr": "45.194.92.0", "len": 24}}])
+        with mock.patch.object(fw, "run", self.nft_fake(js, calls)):
+            b.apply({net("2.57.121.112/32"), net("45.194.92.0/24"), net("5.6.7.8/32")})
+            self.assertEqual(b.dropped(), 9)
+            self.assertEqual(b.count(), 3)
+        script = [c[1] for c in calls if c[0] == ["nft", "-f", "-"]]
+        self.assertEqual(script, ["delete element inet ip_blocklist v4 { 1.2.3.4 }\n"
+                                  "add element inet ip_blocklist v4 { 5.6.7.8 }\n"])
+
+    def test_nft_unchanged_does_nothing(self):
+        b = fw.Nftables("drop")
+        calls = []
+        js = self.table_json(b.signature(), ["2.57.121.112"])
+        with mock.patch.object(fw, "run", self.nft_fake(js, calls)):
+            b.apply({net("2.57.121.112/32")})
+        self.assertFalse([c for c in calls if c[0] == ["nft", "-f", "-"]])
+
+    def test_nft_rebuilds_when_settings_change_or_table_missing(self):
+        for js in (self.table_json("drop|[22]|10", ["2.57.121.112"]), None,
+                   self.table_json("drop|None|0", [{"range": ["1.2.3.4", "1.2.3.5"]}])):
+            b = fw.Nftables("drop")
+            calls = []
+            with mock.patch.object(fw, "run", self.nft_fake(js, calls)):
+                b.apply({net("2.57.121.112/32")})
+            scripts = [c[1] for c in calls if c[0] == ["nft", "-f", "-"]]
+            self.assertEqual(len(scripts), 1)
+            self.assertIn("delete table inet ip_blocklist", scripts[0])
 
     def test_ipset_text_swaps(self):
         t = fw.Ipset("drop").restore_text(self.nets, 65536)
@@ -175,38 +238,98 @@ class TestBackends(unittest.TestCase):
         self.assertIn("swap ip-blocklist4-new ip-blocklist4", t)
         self.assertLess(t.index("add ip-blocklist4-new"), t.index("swap ip-blocklist4-new"))
 
-    def test_ipset_rule_ports(self):
+    def test_ipset_rules(self):
         b = fw.Ipset("drop", [22])
-        self.assertEqual(b.rule("iptables", "ip-blocklist4"),
-                         ["-p", "tcp", "-m", "tcp", "--dport", "22", "-m", "set",
-                          "--match-set", "ip-blocklist4", "src", "-j", "DROP"])
-        b = fw.Ipset("reject", [80, 443])
-        self.assertIn("80,443", b.rule("ip6tables", "ip-blocklist6"))
-        self.assertIn("icmp6-port-unreachable", b.rule("ip6tables", "ip-blocklist6"))
+        self.assertEqual(b.rules("iptables", "ip-blocklist4", [22]),
+                         [["-p", "tcp", "-m", "tcp", "--dport", "22", "-m", "set",
+                           "--match-set", "ip-blocklist4", "src", "-j", "DROP"]])
+        b = fw.Ipset("reject", [80, 443], 5)
+        log, reject = b.rules("ip6tables", "ip-blocklist6", [80, 443])
+        self.assertIn("80,443", reject)
+        self.assertIn("icmp6-port-unreachable", reject)
+        self.assertEqual(log[-6:], ["-j", "LOG", "--log-prefix", "ip-blocklist drop: ",
+                                    "--log-level", "6"])
+        self.assertIn("5/min", log)
 
     def test_iptables_text(self):
         t = fw.Iptables("drop").restore_text(self.nets, 4)
-        self.assertIn("-A IP-BLOCKLIST -s 2.57.121.112/32 -j DROP", t)
+        self.assertIn("-A IP-BLOCKLIST -s 2.57.121.112/32 -j IP-BLOCKLIST-DROP", t)
         self.assertNotIn("2a01", t)
         self.assertTrue(t.rstrip().endswith("COMMIT"))
+        self.assertEqual(fw.Iptables("drop", None, 3).drop_rules("iptables")[-1], ["-j", "DROP"])
 
-    def test_sync_jump_rules_keeps_existing_and_drops_stale(self):
+    def run_listing(self, listing, func):
         calls = []
-        listing = ("-P INPUT ACCEPT\n"
-                   "-A INPUT -j IP-BLOCKLIST\n"
-                   "-A INPUT -p tcp -m tcp --dport 22 -j IP-BLOCKLIST\n"
-                   "-A INPUT -s 1.1.1.1/32 -j ACCEPT\n")
 
         def fake_run(cmd, input_text=None, check=True):
             calls.append(cmd)
             return fw.subprocess.CompletedProcess(cmd, 0, listing if "-S" in cmd else "", "")
 
         with mock.patch.object(fw, "run", fake_run):
-            fw.sync_jump_rules("iptables", "INPUT", ["-j", "IP-BLOCKLIST"],
-                               lambda r: "IP-BLOCKLIST" in r)
-        changes = [c for c in calls if "-S" not in c]
-        self.assertEqual(changes, [["iptables", "-w", "-D", "INPUT", "-p", "tcp", "-m", "tcp",
-                                    "--dport", "22", "-j", "IP-BLOCKLIST"]])
+            result = func()
+        return result, [c for c in calls if "-S" not in c]
+
+    def test_sync_rules_leaves_correct_rules_alone(self):
+        listing = ("-P INPUT ACCEPT\n-A INPUT -j IP-BLOCKLIST\n"
+                   "-A INPUT -s 1.1.1.1/32 -j ACCEPT\n")
+        _, changes = self.run_listing(listing, lambda: fw.sync_rules(
+            "iptables", "INPUT", [["-j", "IP-BLOCKLIST"]], lambda r: "IP-BLOCKLIST" in r))
+        self.assertEqual(changes, [])
+
+    def test_sync_rules_replaces_stale(self):
+        listing = ("-P INPUT ACCEPT\n"
+                   "-A INPUT -p tcp -m tcp --dport 22 -j IP-BLOCKLIST\n"
+                   "-A INPUT -s 1.1.1.1/32 -j ACCEPT\n")
+        _, changes = self.run_listing(listing, lambda: fw.sync_rules(
+            "iptables", "INPUT", [["-j", "IP-BLOCKLIST"]], lambda r: "IP-BLOCKLIST" in r))
+        # The new rule goes in first. (The fake listing doesn't change after
+        # the insert, so the delete-by-position step finds nothing below it.)
+        self.assertEqual(changes[0], ["iptables", "-w", "-I", "INPUT", "1", "-j", "IP-BLOCKLIST"])
+        self.assertEqual(changes[1:], [])
+
+    def test_iptables_counters(self):
+        listing = ("-P INPUT ACCEPT\n"
+                   "-A INPUT -m set --match-set ip-blocklist4 src -m limit --limit 10/min "
+                   '-c 4 240 -j LOG --log-prefix "ip-blocklist drop: " --log-level 6\n'
+                   "-A INPUT -m set --match-set ip-blocklist4 src -c 12 720 -j DROP\n"
+                   "-A INPUT -s 1.1.1.1/32 -c 99 0 -j ACCEPT\n")
+        n, _ = self.run_listing(listing, lambda: fw.iptables_counters(
+            "iptables", "INPUT", lambda r: "ip-blocklist4" in r and "LOG" not in r))
+        self.assertEqual(n, 12)
+
+
+class TestActivityLog(unittest.TestCase):
+    def test_change_lines_with_reasons(self):
+        reasons = fw.parse_reasons("1.2.3.4 # SSH failed login\n5.6.7.8\n")
+        lines = fw.change_lines({"1.2.3.4", "5.6.7.8", "9.9.9.9"}, {"9.9.9.9", "8.8.4.4"}, reasons)
+        self.assertEqual(lines, ["blocked 1.2.3.4 (SSH failed login)", "blocked 5.6.7.8",
+                                 "unblocked 8.8.4.4"])
+
+    def test_change_lines_capped(self):
+        new = {f"5.6.{i // 256}.{i % 256}" for i in range(fw.MAX_IPS_LOGGED + 5)}
+        lines = fw.change_lines(new, set(), {})
+        self.assertEqual(len(lines), fw.MAX_IPS_LOGGED + 1)
+        self.assertEqual(lines[-1], "... and 5 more blocked")
+
+    def test_format_drop(self):
+        line = ("2026-12-11T19:00:01+0000 web kernel: ip-blocklist drop: IN=eth0 OUT= "
+                "MAC=00:11 SRC=45.194.92.12 DST=203.0.113.1 LEN=60 TOS=0x00 PROTO=TCP "
+                "SPT=51234 DPT=22 WINDOW=64240 SYN")
+        self.assertEqual(fw.format_drop(line, {"45.194.92.12": "HTTP 404"}),
+                         "2026-12-11T19:00:01+0000  45.194.92.12" + " " * 27
+                         + " -> TCP port 22  (HTTP 404)")
+        self.assertEqual(fw.format_drop("no fields here", {}), "no fields here")
+
+    def test_health(self):
+        now = fw.now_text()
+        ok = {"checked_at": now, "blocked": ["1.2.3.4", "5.6.7.8"]}
+        self.assertTrue(fw.health(ok, 2, 5).startswith("OK"))
+        self.assertIn("dropped 5 packets", fw.health(ok, 2, 5))
+        self.assertIn("not in the firewall", fw.health(ok, None, None))
+        self.assertIn("holds 1 IPs", fw.health(ok, 1, 0))
+        self.assertIn("no sync has run", fw.health({}, None, None))
+        self.assertIn("no sync for", fw.health(dict(ok, checked_at="2020-01-01 00:00:00 UTC"), 2, 0))
+        self.assertIn("failed: boom", fw.health(dict(ok, last_error="boom"), 2, 0))
 
 
 class TestCommands(Base):
@@ -287,6 +410,75 @@ class TestCommands(Base):
         code, out, _ = self.run_main("-c", cfg, "check", "8.8.8.8")
         self.assertEqual(code, 1)
         self.assertIn("not on the list", out)
+
+    def read_log(self):
+        with open(os.path.join(self.dir, "activity.log")) as f:
+            return f.read()
+
+    def test_sync_writes_activity_log(self):
+        cfg = self.config()
+        self.run_main("-c", cfg, "sync")
+        log = self.read_log()
+        self.assertIn("UTC blocked 2.57.121.112 (SSH failed login)\n", log)
+        self.assertIn("UTC blocked 2a01:4f8:1::5\n", log)
+        self.assertIn("sync: 4 IPs blocked on all ports with nftables (+4 -0)", log)
+        self.assertIn("42 packets dropped so far", log)
+
+        self.write(self.list, LIST.replace("45.194.92.12 # HTTP 404\n", ""))
+        self.run_main("-c", cfg, "sync")
+        log = self.read_log()
+        self.assertIn("UTC unblocked 45.194.92.12\n", log)
+        self.assertIn("(+0 -1)", log)
+
+        code, out, _ = self.run_main("-c", cfg, "log", "-n", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 2)
+        self.assertIn("sync: 3 IPs", out.splitlines()[-1])
+
+    def test_errors_logged_and_shown_in_status(self):
+        os.unlink(self.list)
+        cfg = self.config()
+        self.assertEqual(self.run_main("-c", cfg, "sync")[0], 1)
+        self.assertIn("ERROR sync: Cannot read", self.read_log())
+        _, out, _ = self.run_main("-c", cfg, "status")
+        self.assertIn("PROBLEM: the last run failed", out)
+
+        self.write(self.list, LIST)
+        b = FakeBackend()
+        self.run_main("-c", cfg, "sync", backend=b)
+        _, out, _ = self.run_main("-c", cfg, "status", backend=b)
+        self.assertTrue(out.startswith("OK: the firewall is blocking every IP"), out)
+        self.assertIn("Packets dropped:  42", out)
+
+    def test_download_warning_logged(self):
+        cfg = self.config()
+        self.run_main("-c", cfg, "sync")
+        with mock.patch.object(fw, "download", side_effect=fw.Error("Download failed: boom")):
+            self.run_main("-c", cfg, "sync")
+        self.assertIn("WARNING Download failed: boom. Keeping the last good list.", self.read_log())
+
+    def test_log_file_off(self):
+        cfg = self.config()
+        text = open(cfg).read().replace(f"file = {self.dir}/activity.log", "file =")
+        self.write(cfg, text)
+        self.run_main("-c", cfg, "sync")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "activity.log")))
+        self.assertEqual(self.run_main("-c", cfg, "log")[0], 1)
+
+    def test_log_drops(self):
+        cfg = self.config()
+        self.run_main("-c", cfg, "sync")
+        line = ("2026-12-11T19:00:01+0000 web kernel: ip-blocklist drop: IN=eth0 OUT= "
+                "SRC=2.57.121.112 DST=203.0.113.1 PROTO=TCP SPT=1 DPT=22")
+        with mock.patch.object(fw, "read_kernel_drops", return_value=[line]):
+            _, out, _ = self.run_main("-c", cfg, "log", "--drops")
+        self.assertIn("2.57.121.112", out)
+        self.assertIn("TCP port 22  (SSH failed login)", out)
+
+    def test_contained_entries_dropped(self):
+        kept, _ = fw.filter_networks({net("45.194.92.0/24"), net("45.194.92.12/32"),
+                                      net("5.6.7.8/32")}, [])
+        self.assertEqual(kept, {net("45.194.92.0/24"), net("5.6.7.8/32")})
 
     def test_status(self):
         cfg = self.config("block = both\n")

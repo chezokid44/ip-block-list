@@ -40,12 +40,50 @@ Set `block` in `/etc/ip-blocklist-firewall/config.ini`:
 If SSH or your sites run on other ports, change `ssh_ports` or `web_ports`
 (space-separated). Then apply the change with `sudo ip-blocklist-firewall sync`.
 
+## Checking it works
+
+`sudo ip-blocklist-firewall status` starts with one line that says whether
+everything is fine:
+
+```
+OK: the firewall is blocking every IP on the list and has dropped 1234 packets from them
+```
+
+or what's wrong (a failed download, no sync for hours, the firewall missing
+IPs) and the command that fixes it. Below that it shows the number of IPs
+blocked and packets dropped, and when it last downloaded the list.
+
+`sudo ip-blocklist-firewall log` shows the activity log,
+`/var/log/ip-blocklist-firewall.log`: every IP blocked or unblocked with the
+reason it is on the list, a line for each hourly sync, and any warnings or
+errors.
+
+```
+2026-12-11 20:00:04 UTC blocked 45.194.92.12 (HTTP 404)
+2026-12-11 20:00:04 UTC sync: 36 IPs blocked on all ports with nftables (+1 -0), 1234 packets dropped so far
+```
+
+`sudo ip-blocklist-firewall log --drops` shows the latest packets the
+firewall dropped from listed IPs, with the port they tried and why the IP is
+listed:
+
+```
+2026-12-11T20:03:11+0000  45.194.92.12  -> TCP port 22  (HTTP 404)
+```
+
+Up to 10 dropped packets a minute are written to the kernel log for this
+(`[log] drops_per_minute` in the config; 0 turns it off). Every dropped
+packet is counted in `status` either way. The activity log is rotated
+monthly and a year is kept.
+
 ## Commands
 
 | Command | What it does |
 |---------|--------------|
 | `sudo ip-blocklist-firewall sync` | download the list and update the firewall (the hourly timer runs this) |
-| `sudo ip-blocklist-firewall status` | backend, what is blocked, how many IPs, last download |
+| `sudo ip-blocklist-firewall status` | whether it's working, what is blocked, packets dropped, last download |
+| `sudo ip-blocklist-firewall log` | what each sync blocked and unblocked (`-n 100` for more lines, `-f` to keep watching) |
+| `sudo ip-blocklist-firewall log --drops` | recent packets dropped from listed IPs |
 | `ip-blocklist-firewall check IP` | whether an IP is blocked, allowed or not listed |
 | `sudo ip-blocklist-firewall remove` | take the blocklist out of the firewall (stop the timer too, or it comes back) |
 | `sudo ip-blocklist-firewall update` | install the newest release from GitHub |
@@ -57,8 +95,9 @@ If SSH or your sites run on other ports, change `ssh_ports` or `web_ports`
   otherwise plain iptables (chain `IP-BLOCKLIST`). Your own rules are not
   touched. Set `backend` in the config to choose one.
 - **Updates**: the firewall is made to match the list, so new IPs are blocked
-  and IPs taken off the list are unblocked. The list is loaded in one step, so
-  there's never a moment with nothing blocked.
+  and IPs taken off the list are unblocked. Only the IPs that changed are
+  added or removed, in one step, so there's never a moment with nothing
+  blocked and the drop counters keep counting.
 - **Safety**: if a download fails, or has far fewer IPs than last time, the
   last good list stays in place. Ranges larger than /8 (IPv4) or /32 (IPv6)
   are ignored.

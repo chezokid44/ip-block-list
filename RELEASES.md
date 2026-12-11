@@ -17,6 +17,7 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.6.0 | Firewall agent: activity log and health check | merge of this PR |
 | v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | `ab5b64f` (merge of PR #2) |
 | v1.4.0 | Firewall agent: block the list on any server | `3e85f19` (merge of PR #1) |
 | v1.3.0 | Reason each IP is listed | latest `main` when released |
@@ -28,6 +29,17 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.6.0: Firewall agent: activity log and health check
+
+- `ip-blocklist-firewall` now keeps an activity log, `/var/log/ip-blocklist-firewall.log`: each IP it blocks or unblocks with the reason it is on the list, one line per hourly sync, and any warnings or errors. Show it with `sudo ip-blocklist-firewall log` (`-n 100` for more lines, `-f` to keep watching). It is rotated monthly and a year is kept.
+- Every packet dropped from a listed IP is now counted. `status` shows the total, and its first line now says whether everything is working (`OK: ...`) or what's wrong and how to fix it (`PROBLEM: ...`).
+- Up to 10 dropped packets a minute are written to the kernel log. `sudo ip-blocklist-firewall log --drops` shows them with the IP, the port it tried and why it is listed. Change the rate with `[log] drops_per_minute`, or set it to 0 to turn this off.
+- Syncs now add and remove only the IPs that changed, instead of reloading the whole list, so the counters keep counting between syncs. The first sync after updating reloads the list once.
+- Nothing to change in your config: the new `[log]` settings have defaults (see `firewall/config.example.ini`).
+- The scanner (`ip-blocklist`) is unchanged apart from the version number.
+
+**Attach:** `ip-blocklist_1.6.0_all.deb`, `ip-blocklist_1.6.0_all.deb.sha256`, `ip-blocklist-firewall_1.6.0_all.deb`, `ip-blocklist-firewall_1.6.0_all.deb.sha256`.
 
 ## v1.5.0: Real client IP behind Cloudflare, proxies and tunnels
 
