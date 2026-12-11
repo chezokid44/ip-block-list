@@ -1,23 +1,24 @@
 # Releases
 
-Each step of the build is a release. The tag must point at the commit listed.
+Each step of the build is a release, tagged `vX.Y.Z` (lowercase `v`).
 
 ## How to make a release
 
-On GitHub: **Releases > Draft a new release**, then for the version:
+Releases are made by GitHub Actions (`.github/workflows/release.yml`). To release a new version:
 
-1. **Tag:** type the version (for example `v1.5.0`) and choose **Create new tag on publish**. Under **Target**, pick the commit from the table below, not just `main`, if `main` has moved on since.
-2. **Title:** the heading of the version's section below, for example `v1.5.0: Real client IP behind Cloudflare, proxies and tunnels`.
-3. **Notes:** paste the section's text (everything under its heading, apart from the **Attach** line).
-4. **Files:** attach the files listed in the section's **Attach** line. Build them with `packaging/build-deb.sh VERSION` from that commit; they land in `dist/`.
-5. Publish. Make the newest version the **latest release**, because `ip-blocklist-update` and `ip-blocklist-firewall update` download from the latest release.
+1. In the same pull request as the change, add a section for the new version at the top of the list below, headed `## vX.Y.Z: Title`, with an **Attach:** line, and add a row to the table.
+2. Merge the pull request into `main`.
 
-Release versions in order (v1.4.0 before v1.5.0), so the newest ends up as the latest.
+The workflow then takes the top version in this file and, if it has no release yet, runs the tests, builds both packages with `packaging/build-deb.sh VERSION`, tags the merge commit `vX.Y.Z`, and publishes the release with the section as its notes and the four `.deb` and `.sha256` files attached. The newest version is marked as the **latest release**, which `ip-blocklist-update` and `ip-blocklist-firewall update` download from. A version that already has a release is skipped, so daily blocklist uploads and reruns do nothing.
+
+To release an older version, or to retry, open **Actions > Release > Run workflow** and give the version (for example `1.5.0`). Leave the commit empty to use the commit on `main` where the version's section first appeared, or give a commit to tag that one instead.
+
+If the workflow can't run, make the release by hand: **Releases > Draft a new release**, create the tag on the commit from the table, use the section's heading as the title and its text (without the **Attach** line) as the notes, attach the files built by `packaging/build-deb.sh VERSION` from `dist/`, and mark the newest version as latest.
 
 | Version | Step | Commit |
 |---------|------|--------|
-| v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | merge commit of PR #2 |
-| v1.4.0 | Firewall agent: block the list on any server | merge commit of PR #1 (`dce2c5c` before merging) |
+| v1.5.0 | Real client IP behind Cloudflare, proxies and tunnels | `ab5b64f` (merge of PR #2) |
+| v1.4.0 | Firewall agent: block the list on any server | `3e85f19` (merge of PR #1) |
 | v1.3.0 | Reason each IP is listed | latest `main` when released |
 | v1.2.0 | Watched SSH usernames | latest `main` when released |
 | v1.1.0 | List all IPs seen; manage the allowlist from the command line | latest `main` when released |

@@ -1,0 +1,146 @@
+# Publish a GitHub release for each new version in RELEASES.md.
+#
+# On a push to main that changes RELEASES.md, this takes the version at the
+# top of RELEASES.md. If it has no release yet, it builds both .debs from the
+# commit on main where that version's section first appeared, runs the tests
+# there, tags that commit vX.Y.Z and publishes the release with the section as
+# its notes and the four files attached. A version that already has a release
+# is skipped, so running it again does nothing.
+#
+# Run it by hand (Actions > Release > Run workflow) to release an older
+# version: give the version, and a commit if it should not use the one above.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [RELEASES.md, .github/workflows/release.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 1.5.0 (empty: the top of RELEASES.md)"
+        required: false
+      ref:
+        description: "Commit to tag and build (empty: where the version's section first appeared on main)"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_REF: ${{ inputs.ref }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Work out version and commit
+        id: info
+        run: |
+          set -eu
+          top=$(sed -n 's/^## v\([0-9][0-9.]*\):.*/\1/p' RELEASES.md | head -1)
+          version=${INPUT_VERSION:-$top}
+          version=${version#v}; version=${version#V}
+          case $version in
+            *[!0-9.]*|"") echo "::error::Bad version '$version'"; exit 1 ;;
+          esac
+          tag=v$version
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          heading=$(grep -m1 "^## $tag:" RELEASES.md || true)
+          if [ -z "$heading" ]; then
+            echo "::error::RELEASES.md has no '## $tag: ...' section"; exit 1
+          fi
+          echo "title=${heading#\#\# }" >> "$GITHUB_OUTPUT"
+
+          # Notes: the section's text, without the **Attach:** line.
+          awk -v h="$heading" '
+            $0 == h { on = 1; next }
+            on && /^## / { exit }
+            on && !/^\*\*Attach:\*\*/ { print }
+          ' RELEASES.md | sed -e '/./,$!d' > "$RUNNER_TEMP/notes.md"
+
+          if [ -n "$INPUT_REF" ]; then
+            target=$(git rev-parse --verify "$INPUT_REF^{commit}")
+          elif git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            target=$(git rev-parse "$tag^{commit}")
+            echo "Tag $tag already exists; releasing it."
+          else
+            # The first commit on main's first-parent line whose RELEASES.md
+            # has this version's section: the merge that brought it in.
+            target=
+            for c in $(git rev-list --first-parent --reverse main); do
+              if git show "$c:RELEASES.md" 2>/dev/null | grep -q "^## $tag:"; then
+                target=$c; break
+              fi
+            done
+          fi
+          [ -n "$target" ] || { echo "::error::No commit found for $tag"; exit 1; }
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+
+          # Latest only if this is the highest version released so far.
+          highest=$( { gh release list --limit 200 --json tagName --jq '.[].tagName'; echo "$tag"; } \
+                     | sed 's/^[vV]//' | sort -V | tail -1)
+          if [ "$highest" = "$version" ]; then latest=true; else latest=false; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag from $target (latest: $latest)"
+
+      - name: Test and build at that commit
+        if: steps.info.outputs.skip == 'false'
+        env:
+          TARGET: ${{ steps.info.outputs.target }}
+          VERSION: ${{ steps.info.outputs.version }}
+        run: |
+          set -eu
+          git worktree add --detach "$RUNNER_TEMP/build" "$TARGET"
+          cd "$RUNNER_TEMP/build"
+          python3 -m unittest discover -s tests
+          sh packaging/build-deb.sh "$VERSION"
+          cd dist
+          sha256sum -c ./*.sha256
+          for f in "ip-blocklist_${VERSION}_all.deb" "ip-blocklist-firewall_${VERSION}_all.deb"; do
+            test -f "$f" && test -f "$f.sha256"
+          done
+
+      - name: Publish release
+        if: steps.info.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.info.outputs.tag }}
+          TITLE: ${{ steps.info.outputs.title }}
+          TARGET: ${{ steps.info.outputs.target }}
+          LATEST: ${{ steps.info.outputs.latest }}
+          VERSION: ${{ steps.info.outputs.version }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG appeared meanwhile, nothing to do."; exit 0
+          fi
+          d=$RUNNER_TEMP/build/dist
+          gh release create "$TAG" \
+            --target "$TARGET" \
+            --title "$TITLE" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest="$LATEST" \
+            "$d/ip-blocklist_${VERSION}_all.deb" \
+            "$d/ip-blocklist_${VERSION}_all.deb.sha256" \
+            "$d/ip-blocklist-firewall_${VERSION}_all.deb" \
+            "$d/ip-blocklist-firewall_${VERSION}_all.deb.sha256"
