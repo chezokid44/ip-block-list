@@ -524,6 +524,129 @@ class ScanTests(unittest.TestCase):
         self.assertIn("Listed: 1", out.getvalue())
 
 
+    # ---- behind a proxy
+
+    def proxied_404(self, peer, n=1, **fields):
+        extra = "".join(f' {k}="{v}"' for k, v in fields.items())
+        return "".join(f'{peer} - - [08/Dec/2026:10:00:00 +0000] "GET /nope HTTP/1.1" 404 1 '
+                       f'"-" "x"{extra}\n' for _ in range(n))
+
+    def proxy_config(self, trusted="", cloudflare="no"):
+        self.write_config()
+        with open(self.conf, "a") as f:
+            f.write(f"[proxy]\ntrusted_proxies = {trusted}\ncloudflare = {cloudflare}\n"
+                    f"cloudflare_ranges_file = {self.d}/cf.txt\n")
+
+    def test_log_fields_cannot_be_faked_in_user_agent(self):
+        line = ('104.16.0.1 - - [x] "GET / HTTP/1.1" 404 1 "-" '
+                '"evil \\" x_forwarded_for=\\"9.9.9.9\\"" x_real_ip="45.3.3.3"')
+        r = ib.parse_http_line(line, {404})
+        self.assertEqual(r[3], {"x_real_ip": "45.3.3.3"})
+        # Apache and nginx spellings; other fields ignored.
+        r = ib.parse_http_line('1.2.3.4 - - [x] "GET / HTTP/1.1" 404 1 "-" "x" '
+                               'X-Forwarded-For="45.1.1.1, 1.2.3.4" foo="bar"', {404})
+        self.assertEqual(r[3], {"x_forwarded_for": "45.1.1.1, 1.2.3.4"})
+
+    def test_real_client_ip(self):
+        proxies = ib.Allowlist()
+        proxies.networks = [ipaddress.ip_network("10.0.0.0/8"),
+                            ipaddress.ip_network("104.16.0.0/13")]
+        ip = ib.normalize_ip
+        def real(peer, cf=False, **fields):
+            r = ib.real_client_ip(ip(peer), fields, proxies, cf)
+            return str(r) if r else None
+        self.assertEqual(real("45.1.1.1", x_forwarded_for="9.9.9.9"), "45.1.1.1")  # not a proxy
+        self.assertEqual(real("10.0.0.1", x_forwarded_for="45.1.1.1"), "45.1.1.1")
+        # Right-most untrusted entry wins: the client can fake what is to its left.
+        self.assertEqual(real("10.0.0.1", x_forwarded_for="9.9.9.9, 45.1.1.1, 104.16.0.5"),
+                         "45.1.1.1")
+        self.assertEqual(real("10.0.0.1", x_forwarded_for="45.1.1.1:5555"), "45.1.1.1")
+        self.assertEqual(real("10.0.0.1", x_forwarded_for="[2a01:4f8::1]:80"), "2a01:4f8::1")
+        self.assertEqual(real("10.0.0.1", x_forwarded_for="-", x_real_ip="45.1.1.2"), "45.1.1.2")
+        self.assertIsNone(real("10.0.0.1", x_forwarded_for="-", x_real_ip="-"))
+        self.assertIsNone(real("10.0.0.1"))
+        self.assertIsNone(real("10.0.0.1", x_forwarded_for="10.0.0.2, 104.16.0.5"))
+        # CF-Connecting-IP only counts with cloudflare = yes.
+        self.assertIsNone(real("104.16.0.1", cf_connecting_ip="45.1.1.3"))
+        self.assertEqual(real("104.16.0.1", True, cf_connecting_ip="45.1.1.3"), "45.1.1.3")
+
+    def test_proxy_ips_never_counted_or_listed(self):
+        # Before: the proxy's own IP got listed for its clients' 404s.
+        self.append(self.access, self.http_404("45.7.7.7", 3))
+        self.scan()
+        self.assertEqual(self.listed(), ["45.7.7.7"])
+        self.proxy_config("45.7.7.7")
+        self.append(self.access, self.proxied_404("45.7.7.7", 3, x_forwarded_for="45.1.1.1")
+                    + self.proxied_404("45.7.7.7", 5)  # no header logged
+)
+        self.append(self.auth, self.ssh_fail("45.7.7.7", 3))
+        out = self.scan()
+        self.assertEqual(self.listed(), ["45.1.1.1"])
+        self.assertIsNone(self.counts("45.7.7.7"))
+        self.assertIn("3 counted against the client behind a trusted proxy", out)
+        self.assertIn("Not counted: 5 from a trusted proxy", out)
+
+    def test_cloudflare_tunnel(self):
+        # cloudflared on the same machine: requests come from 127.0.0.1.
+        self.proxy_config("127.0.0.1 ::1", cloudflare="yes")
+        self.append(self.access,
+                    self.proxied_404("127.0.0.1", 3, cf_connecting_ip="45.2.2.2",
+                                     x_forwarded_for="45.2.2.2"))
+        self.append(self.access, self.proxied_404("162.158.1.1", 3, cf_connecting_ip="45.2.2.3"))
+        self.scan()
+        self.assertEqual(self.listed(), ["45.2.2.2", "45.2.2.3"])
+
+    def test_cloudflare_ranges_file_and_proxy_command(self):
+        self.proxy_config("10.1.0.0/16", cloudflare="yes")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ib.main(["-c", self.conf, "proxy", "list"])
+        self.assertIn("10.1.0.0/16", out.getvalue())
+        self.assertIn("173.245.48.0/20", out.getvalue())
+        self.assertIn("built-in list", out.getvalue())
+        with open(os.path.join(self.d, "cf.txt"), "w") as f:
+            f.write("# downloaded\n198.51.100.0/24\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ib.main(["-c", self.conf, "proxy", "list"])
+        self.assertIn("198.51.100.0/24", out.getvalue())
+        self.assertNotIn("173.245.48.0/20", out.getvalue())
+
+    def test_update_cloudflare(self):
+        import urllib.request
+        from unittest import mock
+        pages = {ib.CLOUDFLARE_URLS[0]: b"198.51.100.0/24\n203.0.113.0/24\n",
+                 ib.CLOUDFLARE_URLS[1]: b"2001:db8::/32\n"}
+        def fake(req, timeout):
+            return contextlib.nullcontext(io.BytesIO(pages[req.full_url]))
+        self.proxy_config(cloudflare="yes")
+        with mock.patch.object(urllib.request, "urlopen", fake), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = ib.main(["-c", self.conf, "proxy", "update-cloudflare"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Saved 3 Cloudflare ranges", out.getvalue())
+        self.assertEqual([str(n) for n in ib.read_ranges(os.path.join(self.d, "cf.txt"))],
+                         ["198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32"])
+        # A failed download keeps the old file and does not stop the run.
+        pages[ib.CLOUDFLARE_URLS[1]] = b""
+        with mock.patch.object(urllib.request, "urlopen", fake), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            ib.refresh_cloudflare_ranges(ib.load_config(self.conf), max_age=0)
+        self.assertIn("could not refresh", err.getvalue())
+        self.assertEqual(len(ib.read_ranges(os.path.join(self.d, "cf.txt"))), 3)
+
+    def test_no_proxies_headers_ignored(self):
+        # Without trusted proxies a client could frame any IP with a fake header.
+        self.append(self.access, self.proxied_404("45.4.4.4", 3, x_forwarded_for="8.8.8.8",
+                                                  cf_connecting_ip="8.8.4.4"))
+        self.scan()
+        self.assertEqual(self.listed(), ["45.4.4.4"])
+
+    def test_export_skips_proxies(self):
+        self.append(self.auth, self.ssh_fail("104.16.0.9", 3) + self.ssh_fail("45.1.1.1", 3))
+        self.scan()
+        self.proxy_config(cloudflare="yes")
+        self.assertEqual(self.listed(), ["45.1.1.1"])
+
+
 class ExportTests(ScanTests):
     """Reuses ScanTests' setup and helpers; only runs the tests below."""
 
