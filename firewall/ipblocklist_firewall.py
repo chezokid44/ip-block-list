@@ -1340,7 +1340,7 @@ def usernames_summary(cfg):
 def ensure_watcher(cfg):
     """Start the usernames service if it should run and doesn't (for example
     after an upgrade that didn't start it). Returns a log line, or None."""
-    if not cfg.block_usernames or cfg.block == "web":
+    if not cfg.block_usernames or cfg.block == "web" or os.geteuid() != 0:
         return None
     state = watcher_state()
     if state is None or state in ("active", "activating", "reloading"):
