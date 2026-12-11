@@ -1041,6 +1041,10 @@ def cmd_sync(cfg, args):
                + dropped_text(backend))
     log_lines(cfg, change_lines(new, old, parse_reasons(text)) + [f"sync: {summary}"])
     print(summary)
+    note = ensure_watcher(cfg)
+    if note:
+        log_lines(cfg, [note])
+        print(note, file=sys.stderr if note.startswith("WARNING") else sys.stdout)
     return 0
 
 
@@ -1324,11 +1328,30 @@ def usernames_summary(cfg):
     text = (f"{len(names)} listed, {blocked} IP{'' if blocked == 1 else 's'} "
             "blocked for trying one")
     if cfg.block == "web":
-        text += "; NOT ACTIVE: block = web leaves SSH open (use all, ssh or both)"
+        return text + "; NOT ACTIVE: block = web leaves SSH open (use all, ssh or both)"
     state = watcher_state()
     if state and state != "active":
-        text += f"; PROBLEM: the {WATCH_SERVICE} service is {state}"
+        text += (f"; PROBLEM: the {WATCH_SERVICE} service is {state}. Start it with: "
+                 f"sudo systemctl enable --now {WATCH_SERVICE}  (why it stopped: "
+                 f"sudo journalctl -u {WATCH_SERVICE} -n 20)")
     return text
+
+
+def ensure_watcher(cfg):
+    """Start the usernames service if it should run and doesn't (for example
+    after an upgrade that didn't start it). Returns a log line, or None."""
+    if not cfg.block_usernames or cfg.block == "web":
+        return None
+    state = watcher_state()
+    if state is None or state in ("active", "activating", "reloading"):
+        return None
+    r = run(["systemctl", "enable", "--now", WATCH_SERVICE], check=False)
+    after = watcher_state()
+    if r.returncode == 0 and after in ("active", "activating"):
+        return f"usernames: the {WATCH_SERVICE} service was {state}; started it"
+    return (f"WARNING usernames: the {WATCH_SERVICE} service is {after} and could not "
+            f"be started: {(r.stderr or r.stdout).strip() or 'no error given'}. "
+            f"See: journalctl -u {WATCH_SERVICE} -n 20")
 
 
 def cmd_remove(cfg, args):
@@ -1898,6 +1921,12 @@ def cmd_usernames(cfg, args):
         svc = watcher_state()
         if svc is not None:
             print(f"Watcher service:   {svc} ({WATCH_SERVICE})")
+            if svc != "active" and cfg.block != "web":
+                print(f"\nStart it with: sudo systemctl enable --now {WATCH_SERVICE}")
+                last = run(["journalctl", "-u", WATCH_SERVICE, "-n", "10", "--no-pager",
+                            "-o", "short-iso"], check=False).stdout.strip()
+                if last:
+                    print("Its last log lines:\n" + textwrap.indent(last, "  "))
         print(f"\nIPs blocked here: sudo {PACKAGE} usernames blocked")
         return 0
     if action == "list":
