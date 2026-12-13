@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 64
-# Updated: 2026-12-13 14:30:26 UTC
+# Entries: 68
+# Updated: 2026-12-13 20:07:05 UTC
 1234
 abc
 admian
@@ -16,6 +16,7 @@ btf
 cf1c22
 config
 debian
+dell
 developer
 docker
 ec2-user
@@ -39,12 +40,14 @@ node
 office
 operator
 oracle
+pi
 plex
 postgres
 ps
 psybnc
 rebecca
 root
+server
 software
 sol
 sshd
@@ -62,6 +65,7 @@ user1
 user2
 user3
 username
+usuario
 validator
 www
 xbmc
