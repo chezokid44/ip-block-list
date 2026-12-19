@@ -105,6 +105,10 @@ DEFAULTS = {
         "title": "IP blocklist: IPs with 3 or more failed logins or 404 errors",
         # Add "# reason" after each IP, e.g. "1.2.3.4 # SSH failed login".
         "reasons": "yes",
+        # yes = keep the entries already in the file (for example ones
+        # uploaded by another server) and only add to them; no = replace the
+        # file with this server's own list. Allowlisted IPs are always removed.
+        "merge": "yes",
     },
     "usernames": {
         # Keep the usernames tried in failed SSH logins and publish the ones
@@ -988,9 +992,36 @@ def listed_ips(conn, allow=None):
 
 # ----------------------------------------------------------------- export
 
-def export_blocklist(conn, path, allow=None, header=True, title="", reasons=True):
+def existing_entries(path):
+    """{entry: text after '#'} for the entry lines of an existing list file,
+    so a merge keeps another server's reasons."""
+    found = {}
+    for line in _read_body(path) or []:
+        entry, _, note = line.partition("#")
+        entry = entry.strip()
+        if entry and entry not in found:
+            found[entry] = note.strip()
+    return found
+
+
+def kept_ips(path, allow=None):
+    """{ip: reason} of the IPs already in the list file that a merge keeps:
+    valid and not allowlisted."""
+    kept = {}
+    for text, note in existing_entries(path).items():
+        ip = normalize_ip(text)
+        if ip is None or (allow and ip in allow):
+            continue
+        kept.setdefault(str(ip), note)
+    return kept
+
+
+def export_blocklist(conn, path, allow=None, header=True, title="", reasons=True,
+                     merge=False):
     """Write listed IPs to path, one per line, sorted, no duplicates, each
-    followed by "# reason" when reasons is on.
+    followed by "# reason" when reasons is on. With merge, the IPs already
+    in the file stay (unless allowlisted), so several servers can feed one
+    list and none of them removes what the others added.
     The file is only rewritten when its entries change, so the header
     time (and git) only change when the list does. The write is atomic: a
     reader never sees a half-written file. Returns (changed, count)."""
@@ -1004,6 +1035,12 @@ def export_blocklist(conn, path, allow=None, header=True, title="", reasons=True
             continue
         seen.add(str(ip))
         ips.append(str(ip))
+    if merge:
+        for ip, note in kept_ips(path, allow).items():
+            if ip not in seen:
+                seen.add(ip)
+                ips.append(ip)
+                reason_of[ip] = note
     ips.sort(key=ip_sort_key)
     body = [f"{ip} # {reason_of[ip]}" if reasons and reason_of.get(ip) else ip
             for ip in ips]
@@ -1090,10 +1127,20 @@ def listed_usernames(conn, cfg):
                   if username_status(name, ips, cfg, allowed, local) == "listed")
 
 
-def export_usernames(conn, cfg, path, header=True):
+def export_usernames(conn, cfg, path, header=True, merge=False):
     """Write the published usernames to path, one per line, sorted. Like the
-    IP list, only rewritten when the names change. Returns (changed, count)."""
+    IP list, only rewritten when the names change, and with merge the names
+    already in the file stay unless they are allowlisted or a local account.
+    Returns (changed, count)."""
     names = listed_usernames(conn, cfg)
+    if merge:
+        allowed = read_watch_users(cfg.get("usernames", "allowlist"))
+        local = (local_login_users() if cfg.getboolean("usernames", "skip_local_users")
+                 else set())
+        names = sorted(set(names) | {
+            n for n in existing_entries(path)
+            if PUBLISHABLE_USERNAME.match(n) and not matches_any(n, allowed)
+            and n not in local})
     if _read_body(path) == names and _has_header(path) == header:
         return False, len(names)
     lines = []
@@ -1208,7 +1255,7 @@ def repo_root(path):
     return r.stdout.strip()
 
 
-def publish(conn, cfg, log=print):
+def publish(conn, cfg, log=print, replace=False):
     """Export the blocklist into its git clone, commit if it changed and
     push. Safe to rerun: a commit that failed to push is pushed next time.
     Returns a one-line summary."""
@@ -1217,6 +1264,7 @@ def publish(conn, cfg, log=print):
     repo = repo_root(path)
     git = Git(repo, cfg)
     rel = os.path.relpath(path, repo)
+    merge = cfg.getboolean("export", "merge") and not replace
 
     current = git("symbolic-ref", "--short", "HEAD").stdout.strip()
     if current != branch:
@@ -1242,7 +1290,7 @@ def publish(conn, cfg, log=print):
     changed, count = export_blocklist(
         conn, path, protected(cfg),
         cfg.getboolean("export", "header"), cfg.get("export", "title"),
-        cfg.getboolean("export", "reasons"))
+        cfg.getboolean("export", "reasons"), merge)
     after = set(read_exported_ips(path) or [])
     paths = [rel]
     parts = [f"{count} IPs (+{len(after - before)} -{len(before - after)})"]
@@ -1258,7 +1306,7 @@ def publish(conn, cfg, log=print):
             ubefore = (set(ips_in_text(shown.stdout))
                        if shown is not None and shown.returncode == 0 else set())
             _, ucount = export_usernames(conn, cfg, upath,
-                                         cfg.getboolean("export", "header"))
+                                         cfg.getboolean("export", "header"), merge)
             uafter = set(read_exported_ips(upath) or [])
             if uafter != ubefore:
                 parts.append(f"{ucount} usernames "
@@ -1396,8 +1444,13 @@ def main(argv=None):
     p.add_argument("-o", "--output", help="file to write (default: [export] output)")
     p.add_argument("--no-header", action="store_true", help="no comment lines at the top")
     p.add_argument("--no-reasons", action="store_true", help="no '# reason' after each IP")
+    p.add_argument("--replace", action="store_true",
+                   help="write only this server's list, dropping entries already in "
+                        "the file (default with [export] merge = yes: add to them)")
     p = sub.add_parser("publish", help="scan, export, commit and push to the git repo")
     p.add_argument("--no-scan", action="store_true", help="skip the scan, just export and push")
+    p.add_argument("--replace", action="store_true",
+                   help="upload only this server's list, dropping entries others added")
     p.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1603,7 +1656,7 @@ def run_command(args, cfg, db_path, conn):
                 return 1
             if args.cmd == "publish":
                 try:
-                    print(publish(conn, cfg))
+                    print(publish(conn, cfg, replace=args.replace))
                 except GitError as e:
                     print(f"error: {e}", file=sys.stderr)
                     return 1
@@ -1623,14 +1676,16 @@ def run_command(args, cfg, db_path, conn):
     elif args.cmd == "export":
         path = args.output or cfg.get("export", "output")
         header = cfg.getboolean("export", "header") and not args.no_header
+        merge = cfg.getboolean("export", "merge") and not args.replace
         changed, count = export_blocklist(
             conn, path, protected(cfg),
             header, cfg.get("export", "title"),
-            cfg.getboolean("export", "reasons") and not args.no_reasons)
+            cfg.getboolean("export", "reasons") and not args.no_reasons,
+            merge)
         print(f"{'Wrote' if changed else 'Unchanged:'} {path} ({count} IPs)")
         if cfg.getboolean("usernames", "enabled") and not args.output:
             upath = usernames_output(cfg)
-            changed, count = export_usernames(conn, cfg, upath, header)
+            changed, count = export_usernames(conn, cfg, upath, header, merge)
             print(f"{'Wrote' if changed else 'Unchanged:'} {upath} ({count} usernames)")
     elif args.cmd == "show":
         ip = normalize_ip(args.ip)

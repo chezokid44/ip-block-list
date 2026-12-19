@@ -17,6 +17,7 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 
 | Version | Step | Commit |
 |---------|------|--------|
+| v1.9.0 | Uploads add to the list instead of replacing it | merge of this PR |
 | v1.8.1 | Firewall agent: start the usernames service if it is not running | merge of this PR |
 | v1.8.0 | SSH usernames list and blocking IPs that try them | `2c0298d` (merge of PR #7) |
 | v1.7.1 | Firewall agent: show blocked connections in status | `01df56a` (merge of PR #6) |
@@ -33,6 +34,15 @@ If the workflow can't run, make the release by hand: **Releases > Draft a new re
 | v0.3.0 | Step 3: publish (daily upload to this repo) | `0f092d4` |
 | v0.2.0 | Step 2: export to blocklist/blocklist.txt | `46953cc` |
 | v0.1.0 | Step 1: log scanner and SQLite database | `0e35d8f` |
+
+## v1.9.0: Uploads add to the list instead of replacing it
+
+- The daily upload (`publish`) and `export` now keep the IPs and usernames that are already in the list file and only add this server's new ones. Before, each upload replaced the file with the server's own list, so when two servers uploaded to the same repo, the one that ran last wiped what the other had added.
+- Allowlisted IPs (and names on the usernames allowlist or local accounts) are still taken out of the list.
+- Where an IP is in both, this server's reason is used; otherwise the reason already in the file is kept.
+- New setting `[export] merge = yes`. Set it to `no`, or run `ip-blocklist publish --replace` (or `export --replace`) once, to upload only this server's own list.
+
+**Attach:** `ip-blocklist_1.9.0_all.deb`, `ip-blocklist_1.9.0_all.deb.sha256`, `ip-blocklist-firewall_1.9.0_all.deb`, `ip-blocklist-firewall_1.9.0_all.deb.sha256`.
 
 ## v1.8.1: Firewall agent: start the usernames service if it is not running
 

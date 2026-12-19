@@ -855,7 +855,81 @@ class PublishTests(ScanTests):
         with open(self.allow, "w") as f:
             f.write("45.9.9.9\n")
         self.publish()
-        self.assertEqual(self.remote_log()[0], "Update blocklist: 1 IPs (+0 -1), 0 usernames (+0 -1)")
+        # The username stays: names already published are only taken out by
+        # the usernames allowlist.
+        self.assertEqual(self.remote_log()[0], "Update blocklist: 1 IPs (+0 -1)")
+        self.assertEqual(self.remote_file(), ["45.1.1.1"])
+
+    def other_server_pushes(self, lines, names=None):
+        """Another server uploads its own list to the same repo."""
+        other = os.path.join(self.d, "other-server")
+        if not os.path.exists(other):
+            run_git("clone", "-q", self.remote, other)
+        if run_git("--git-dir", self.remote, "branch", "--list", "main").strip():
+            run_git("pull", "-q", "origin", "main", cwd=other)
+        os.makedirs(os.path.join(other, "blocklist"), exist_ok=True)
+        with open(os.path.join(other, "blocklist", "blocklist.txt"), "w") as f:
+            f.write("# Entries: %d\n" % len(lines) + "".join(l + "\n" for l in lines))
+        files = ["blocklist/blocklist.txt"]
+        if names is not None:
+            with open(os.path.join(other, "blocklist", "usernames.txt"), "w") as f:
+                f.write("# Entries\n" + "".join(n + "\n" for n in names))
+            files.append("blocklist/usernames.txt")
+        run_git("add", *files, cwd=other)
+        run_git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "other", cwd=other)
+        run_git("push", "-q", cwd=other)
+
+    def remote_text(self, name):
+        return run_git("--git-dir", self.remote, "show", f"main:blocklist/{name}")
+
+    def test_merges_with_list_another_server_uploaded(self):
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3) + self.ssh_fail("45.1.1.2", 3))
+        self.publish()
+        # A second server replaces the list with its own two IPs (the bug).
+        self.other_server_pushes(["2.25.97.143 # SSH failed login",
+                                  "45.1.1.2 # HTTP 404"], ["admin", "oracle"])
+        rc, out = self.publish("--no-scan")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.remote_file(), ["2.25.97.143", "45.1.1.1", "45.1.1.2"])
+        text = self.remote_text("blocklist.txt")
+        self.assertIn("# Entries: 3", text)
+        self.assertIn("2.25.97.143 # SSH failed login", text)   # its reason kept
+        self.assertIn("45.1.1.2 # SSH failed login", text)      # ours wins
+        self.assertEqual(ib.ips_in_text(self.remote_text("usernames.txt")),
+                         ["admin", "oracle", "root"])
+        self.assertEqual(self.remote_log()[0],
+                         "Update blocklist: 3 IPs (+1 -0), 3 usernames (+1 -0)")
+
+    def test_merge_never_removes_and_reruns_are_stable(self):
+        self.other_server_pushes(["9.9.9.9"])
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish()
+        self.assertEqual(self.remote_file(), ["9.9.9.9", "45.1.1.1"])
+        rc, out = self.publish()
+        self.assertIn("nothing to push", out)
+
+    def test_merge_still_drops_allowlisted(self):
+        self.other_server_pushes(["9.9.9.9", "8.8.8.8"], ["admin", "mike"])
+        with open(self.allow, "w") as f:
+            f.write("8.8.8.8\n")
+        with open(os.path.join(self.d, "usernames-allow.txt"), "w") as f:
+            f.write("mike\n")
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish()
+        self.assertEqual(self.remote_file(), ["9.9.9.9", "45.1.1.1"])
+        self.assertEqual(ib.ips_in_text(self.remote_text("usernames.txt")), ["admin"])
+
+    def test_replace_flag_and_merge_off(self):
+        self.other_server_pushes(["9.9.9.9"])
+        self.append(self.auth, self.ssh_fail("45.1.1.1", 3))
+        self.publish("--replace")
+        self.assertEqual(self.remote_file(), ["45.1.1.1"])
+        self.other_server_pushes(["9.9.9.9"])
+        with open(self.conf) as f:
+            text = f.read()
+        with open(self.conf, "w") as f:
+            f.write(text.replace("[export]\n", "[export]\nmerge = no\n"))
+        self.publish()
         self.assertEqual(self.remote_file(), ["45.1.1.1"])
 
     def test_not_a_git_clone(self):
