@@ -241,7 +241,8 @@ ip-blocklist list --all         # every IP seen: counts, listed or not, last see
 ip-blocklist show 1.2.3.4       # failure counts for one IP
 ip-blocklist stats              # totals
 ip-blocklist export [-o FILE]   # write the blocklist text file
-ip-blocklist publish            # scan, export, commit and push
+ip-blocklist publish            # scan, export, commit and push (adds to the list in the repo)
+ip-blocklist publish --replace  # upload only this server's list, dropping what others added
 ip-blocklist allow list         # show the allowlist
 ip-blocklist allow add 203.0.113.7 -m "my laptop"   # IP or CIDR, optional note
 ip-blocklist allow remove 203.0.113.7
@@ -274,6 +275,7 @@ most likely to change are:
 | `[http] statuses` | `404` | Add `401` to also count failed HTTP logins |
 | `[http] ignore_paths` | favicon, robots.txt, touch icons | 404s on these paths don't count |
 | `[export] output` | `/var/lib/ip-blocklist/repo/blocklist/blocklist.txt` | Where the list is written; must be inside the git clone for `publish` |
+| `[export] merge` | `yes` | Only add to the list: IPs and usernames already in the file (for example from another server uploading to the same repo) stay; allowlisted ones are still taken out. `no` = each upload replaces the list with this server's own |
 | `[proxy] trusted_proxies` | (none) | Proxies/tunnels in front of the web server; see [below](#behind-cloudflare-a-proxy-or-a-tunnel) |
 | `[proxy] cloudflare` | `no` | `yes` trusts Cloudflare's IP ranges and `CF-Connecting-IP` |
 | `[usernames] enabled` | `yes` | Keep the usernames tried and publish `usernames.txt` |
