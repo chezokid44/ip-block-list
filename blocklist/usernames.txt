@@ -1,12 +1,17 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 93
-# Updated: 2026-12-18 00:13:36 UTC
+# Entries: 111
+# Updated: 2026-12-19 00:19:08 UTC
 1234
+Administrator
 RPM
+Root
 Support
+User
 _
+a
 abc
 adam
+adm
 admian
 admin
 admin1
@@ -24,16 +29,23 @@ cf1c22
 client
 config
 daniel
+data
 debian
 default
 dell
 demo
 deploy
+dev
 developer
 docker
 ec2-user
+eigenlayer
+erp
+firedancer
+frappe
 ftp
 ftpuser
+fun
 george
 git
 guest
@@ -43,15 +55,18 @@ huawei
 installer
 joggler
 joro
+kafka
 kim
 lab
 library
+mapr
 matrix
 mysql
 newadmin
 nikita
 nobody
 node
+nutanix
 nvidia
 office
 oneadmin
@@ -61,6 +76,7 @@ peter
 pi
 plex
 postgres
+prueba
 ps
 psybnc
 rebecca
@@ -74,9 +90,11 @@ supervisor
 support
 sync
 system
+telecomadmin
 test
 test1
 test2
+teste
 testing
 testuser
 thomas
