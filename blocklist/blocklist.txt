@@ -1,6 +1,6 @@
 # IP blocklist: IPs with 3 or more failed logins or 404 errors
-# Entries: 180
-# Updated: 2026-12-19 20:59:32 UTC
+# Entries: 183
+# Updated: 2026-12-20 00:07:36 UTC
 # Format: IP # reason (ignore everything from '#' to the end of a line)
 2.25.97.143 # SSH failed login
 2.57.121.25 # SSH failed login
@@ -14,6 +14,7 @@
 23.94.145.35 # HTTP 404
 27.79.5.175 # SSH failed login, SSH watched user (root)
 31.14.254.32 # HTTP 404
+31.14.254.79 # HTTP 404
 34.92.142.68 # HTTP 404
 35.206.140.36 # HTTP 404
 35.206.146.231 # HTTP 404
@@ -104,6 +105,7 @@
 109.191.3.167 # SSH failed login
 110.10.176.164 # SSH watched user (root)
 112.194.164.232 # SSH failed login, SSH watched user (root)
+121.178.185.141 # SSH failed login, SSH watched user (root)
 121.224.5.228 # SSH watched user (root)
 122.184.78.201 # HTTP 404
 129.213.151.234 # HTTP 404
@@ -136,6 +138,7 @@
 179.43.189.106 # HTTP 404
 180.93.99.118 # SSH failed login, SSH watched user (root)
 182.75.197.174 # SSH failed login
+185.242.3.9 # HTTP 404
 186.201.240.42 # SSH failed login, SSH watched user (root)
 186.215.197.13 # SSH failed login
 187.17.228.240 # HTTP 404
