@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 135
-# Updated: 2026-12-21 00:28:07 UTC
+# Entries: 146
+# Updated: 2026-12-22 00:02:41 UTC
 1
 1234
 12345
@@ -27,11 +27,14 @@ amax
 ansible
 anton
 apache
+array
 auto
 backup
+backups
 belkinstyle
 blank
 btf
+carlos
 centos
 cf1c22
 client
@@ -57,6 +60,7 @@ fun
 george
 git
 gns3
+grid
 guest
 guest1
 hadoop
@@ -74,6 +78,7 @@ library
 manager
 mapr
 mark
+master
 matrix
 monitor
 mysql
@@ -88,6 +93,7 @@ office
 oneadmin
 operator
 oracle
+pakchoi
 peter
 pi
 plex
@@ -100,9 +106,13 @@ public
 rebecca
 root
 router
+scanner
 server
 software
 sol
+solana
+solv
+sonar
 squid
 sshadmin
 sshd
@@ -123,6 +133,7 @@ thomas
 trader
 trading
 ubnt
+ubuntu123
 unknown
 user
 user1
