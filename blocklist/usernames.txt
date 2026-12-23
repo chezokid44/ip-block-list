@@ -1,7 +1,8 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 146
-# Updated: 2026-12-22 00:02:41 UTC
+# Entries: 153
+# Updated: 2026-12-23 00:26:36 UTC
 1
+1111
 1234
 12345
 Admin
@@ -14,6 +15,7 @@ Test
 Ubnt
 User
 _
+__venice_probe__
 a
 abc
 adam
@@ -32,11 +34,13 @@ auto
 backup
 backups
 belkinstyle
+bin
 blank
 btf
 carlos
 centos
 cf1c22
+claude
 client
 config
 daniel
@@ -63,6 +67,7 @@ gns3
 grid
 guest
 guest1
+hacluster
 hadoop
 helpdesk
 huawei
@@ -84,6 +89,7 @@ monitor
 mysql
 newadmin
 nexus
+nginx
 nikita
 nobody
 node
@@ -108,6 +114,7 @@ root
 router
 scanner
 server
+sftp
 software
 sol
 solana
