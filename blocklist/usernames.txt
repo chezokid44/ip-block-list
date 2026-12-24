@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 153
-# Updated: 2026-12-23 00:26:36 UTC
+# Entries: 179
+# Updated: 2026-12-24 00:09:26 UTC
 1
 1111
 1234
@@ -13,6 +13,7 @@ Sujan
 Support
 Test
 Ubnt
+Unknown
 User
 _
 __venice_probe__
@@ -25,8 +26,11 @@ admin
 admin1
 administrator
 alpine
+amanda
 amax
+andrew
 ansible
+anthony
 anton
 apache
 array
@@ -40,11 +44,15 @@ btf
 carlos
 centos
 cf1c22
+charles
+christopher
 claude
 client
 config
+daemon
 daniel
 data
+david
 debian
 default
 dell
@@ -53,6 +61,7 @@ deploy
 dev
 developer
 docker
+donald
 ec2-user
 eigenlayer
 erp
@@ -70,11 +79,17 @@ guest1
 hacluster
 hadoop
 helpdesk
+hermes
 huawei
 installer
 jack
+james
+jenkins
+jesse
 joggler
+john
 joro
+joseph
 kafka
 kevin
 kim
@@ -83,8 +98,11 @@ library
 manager
 mapr
 mark
+mary
 master
 matrix
+matthew
+michael
 monitor
 mysql
 newadmin
@@ -97,9 +115,12 @@ nutanix
 nvidia
 office
 oneadmin
+openvpn
 operator
 oracle
 pakchoi
+patricia
+paul
 peter
 pi
 plex
@@ -110,6 +131,8 @@ ps
 psybnc
 public
 rebecca
+richard
+robert
 root
 router
 scanner
@@ -124,6 +147,7 @@ squid
 sshadmin
 sshd
 steam
+steven
 student
 supervisor
 support
@@ -149,8 +173,10 @@ user3
 username
 usuario
 uucp
+vagrant
 validator
 vpn
 vyos
+william
 www
 xbmc
