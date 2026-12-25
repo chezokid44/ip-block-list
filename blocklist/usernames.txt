@@ -1,12 +1,14 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 179
-# Updated: 2026-12-24 00:09:26 UTC
+# Entries: 196
+# Updated: 2026-12-25 00:27:08 UTC
 1
 1111
 1234
 12345
+123456
 Admin
 Administrator
+NL5xUDpV2xRa
 RPM
 Root
 Sujan
@@ -25,6 +27,7 @@ admian
 admin
 admin1
 administrator
+adminpldt
 alpine
 amanda
 amax
@@ -37,6 +40,7 @@ array
 auto
 backup
 backups
+barbara
 belkinstyle
 bin
 blank
@@ -64,6 +68,8 @@ docker
 donald
 ec2-user
 eigenlayer
+elizabeth
+eric
 erp
 firedancer
 frappe
@@ -85,16 +91,20 @@ installer
 jack
 james
 jenkins
+jennifer
 jesse
 joggler
 john
 joro
 joseph
+joshua
 kafka
 kevin
 kim
 lab
 library
+linda
+login
 manager
 mapr
 mark
@@ -103,6 +113,7 @@ master
 matrix
 matthew
 michael
+misp
 monitor
 mysql
 newadmin
@@ -137,6 +148,7 @@ root
 router
 scanner
 server
+service
 sftp
 software
 sol
@@ -149,10 +161,12 @@ sshd
 steam
 steven
 student
+super
 supervisor
 support
 sync
 system
+teamspeak
 telecomadmin
 test
 test1
@@ -163,7 +177,9 @@ testuser
 thomas
 trader
 trading
+ts3
 ubnt
+ubuntu1
 ubuntu123
 unknown
 user
@@ -180,3 +196,4 @@ vyos
 william
 www
 xbmc
+zabbix
