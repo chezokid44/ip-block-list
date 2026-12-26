@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 197
-# Updated: 2026-12-26 00:09:26 UTC
+# Entries: 200
+# Updated: 2026-12-26 00:12:41 UTC
 1
 1111
 1234
@@ -8,6 +8,7 @@
 123456
 Admin
 Administrator
+Debian
 NL5xUDpV2xRa
 RPM
 Root
@@ -28,10 +29,12 @@ admin
 admin1
 administrator
 adminpldt
+alex
 alpine
 amanda
 amax
 andrew
+anonymous
 ansible
 anthony
 anton
@@ -171,6 +174,7 @@ telecomadmin
 test
 test1
 test2
+test3
 teste
 testing
 testuser
@@ -179,7 +183,6 @@ trader
 trading
 ts3
 ubnt
-ubuntu
 ubuntu1
 ubuntu123
 unknown
