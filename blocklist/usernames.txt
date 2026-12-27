@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 201
-# Updated: 2026-12-27 00:19:53 UTC
+# Entries: 219
+# Updated: 2026-12-27 00:20:41 UTC
 1
 1111
 1234
@@ -9,6 +9,7 @@
 Admin
 Administrator
 Debian
+Default
 NL5xUDpV2xRa
 RPM
 Root
@@ -39,6 +40,7 @@ ansible
 anthony
 anton
 apache
+app
 array
 auto
 backup
@@ -46,6 +48,7 @@ backups
 barbara
 belkinstyle
 bin
+bittensor
 blank
 btf
 carlos
@@ -55,6 +58,7 @@ charles
 christopher
 claude
 client
+cms
 config
 daemon
 daniel
@@ -71,15 +75,21 @@ docker
 donald
 ec2-user
 eigenlayer
+elasticsearch
 elizabeth
 eric
 erp
+es
+eth
+ethereum
 firedancer
 frappe
 ftp
+ftpadmin
 ftpuser
 fun
 george
+gg
 git
 gns3
 grid
@@ -90,17 +100,20 @@ hadoop
 helpdesk
 hermes
 huawei
+info
 installer
 jack
 james
 jenkins
 jennifer
 jesse
+jito
 joggler
 john
 joro
 joseph
 joshua
+justin
 kafka
 kevin
 kim
@@ -119,6 +132,7 @@ michael
 misp
 monitor
 mysql
+nagios
 newadmin
 nexus
 nginx
@@ -151,6 +165,7 @@ root
 router
 scanner
 server
+server1
 service
 sftp
 software
@@ -169,6 +184,7 @@ supervisor
 support
 sync
 system
+tao
 teamspeak
 telecomadmin
 test
@@ -183,7 +199,6 @@ trader
 trading
 ts3
 ubnt
-ubuntu
 ubuntu1
 ubuntu123
 unknown
@@ -197,8 +212,11 @@ uucp
 vagrant
 validator
 vpn
+vyatta
 vyos
+webtest
 william
 www
 xbmc
 zabbix
+zhou
