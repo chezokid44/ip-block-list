@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 231
-# Updated: 2026-12-28 00:04:30 UTC
+# Entries: 232
+# Updated: 2026-12-28 00:26:53 UTC
 1
 1111
 1234
@@ -209,6 +209,7 @@ trading
 ts3
 tsserver
 ubnt
+ubuntu
 ubuntu1
 ubuntu123
 unknown
