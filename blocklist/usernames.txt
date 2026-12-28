@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 219
-# Updated: 2026-12-27 00:20:41 UTC
+# Entries: 231
+# Updated: 2026-12-28 00:04:30 UTC
 1
 1111
 1234
@@ -55,9 +55,12 @@ carlos
 centos
 cf1c22
 charles
+chen
 christopher
 claude
 client
+clore
+cloreai
 cms
 config
 daemon
@@ -81,6 +84,7 @@ eric
 erp
 es
 eth
+ethdocker
 ethereum
 firedancer
 frappe
@@ -101,6 +105,7 @@ helpdesk
 hermes
 huawei
 info
+inspur
 installer
 jack
 james
@@ -129,6 +134,8 @@ master
 matrix
 matthew
 michael
+mima
+mina
 misp
 monitor
 mysql
@@ -176,6 +183,7 @@ sonar
 squid
 sshadmin
 sshd
+star
 steam
 steven
 student
@@ -184,6 +192,7 @@ supervisor
 support
 sync
 system
+szy
 tao
 teamspeak
 telecomadmin
@@ -198,6 +207,7 @@ thomas
 trader
 trading
 ts3
+tsserver
 ubnt
 ubuntu1
 ubuntu123
@@ -211,6 +221,8 @@ usuario
 uucp
 vagrant
 validator
+vastai
+video
 vpn
 vyatta
 vyos

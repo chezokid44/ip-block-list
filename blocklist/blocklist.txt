@@ -1,6 +1,6 @@
 # IP blocklist: IPs with 3 or more failed logins or 404 errors
-# Entries: 560
-# Updated: 2026-12-27 00:20:41 UTC
+# Entries: 622
+# Updated: 2026-12-28 00:04:30 UTC
 # Format: IP # reason (ignore everything from '#' to the end of a line)
 1.235.192.130 # SSH failed login, SSH watched user (root)
 2.25.97.143 # SSH failed login
@@ -22,6 +22,7 @@
 5.238.54.143 # SSH failed login
 8.159.155.137 # HTTP 404
 8.218.143.151 # HTTP 404
+13.68.214.34 # SSH failed login, SSH watched user (root)
 14.103.111.13 # SSH watched user (root)
 14.103.117.85 # SSH watched user (root)
 14.103.118.106 # SSH watched user (root)
@@ -64,23 +65,28 @@
 35.210.157.247 # HTTP 404
 35.210.158.208 # HTTP 404
 35.210.178.114 # HTTP 404
+35.210.178.145 # HTTP 404
 35.210.184.14 # HTTP 404
 35.210.208.132 # HTTP 404
 36.57.115.15 # SSH failed login
 36.64.211.93 # SSH failed login
 36.141.93.74 # SSH watched user (root)
+37.10.113.220 # HTTP 404
 37.53.241.98 # SSH failed login
 37.238.45.11 # SSH failed login, SSH watched user (root)
 38.141.252.55 # SSH failed login
 38.224.223.228 # SSH failed login, SSH watched user (root)
 39.96.19.103 # HTTP 404
+39.118.24.100 # SSH failed login
 39.129.103.51 # SSH failed login
 39.164.94.190 # SSH failed login
 40.76.184.116 # HTTP 404
 41.128.181.196 # SSH failed login
+41.175.87.7 # SSH failed login
 41.175.121.139 # SSH failed login, SSH watched user (root)
 41.207.248.138 # SSH failed login
 41.215.146.195 # SSH failed login
+41.224.62.206 # SSH failed login
 42.51.41.137 # SSH watched user (root)
 42.200.73.3 # SSH failed login, SSH watched user (root)
 43.133.180.96 # HTTP 404
@@ -99,19 +105,27 @@
 45.194.92.12 # HTTP 404
 46.59.88.232 # SSH failed login
 46.101.173.57 # HTTP 404
+46.138.254.1 # SSH failed login, SSH watched user (root)
 46.151.178.14 # HTTP 404
 46.210.94.61 # SSH failed login, SSH watched user (root)
+47.94.122.58 # HTTP 404
 47.103.90.33 # HTTP 404
 49.51.184.53 # HTTP 404
 49.235.148.123 # SSH watched user (root)
 51.8.147.160 # SSH failed login, SSH watched user (root)
 51.12.209.189 # HTTP 404
+51.12.216.205 # HTTP 404
+57.154.39.153 # SSH failed login, SSH watched user (root)
 58.17.128.7 # SSH failed login
+58.20.201.4 # SSH watched user (root)
+58.56.128.190 # SSH failed login
 58.152.121.45 # SSH failed login, SSH watched user (root)
 59.37.13.66 # SSH failed login
 59.180.134.60 # HTTP 404
+60.205.59.61 # HTTP 404
 60.209.128.170 # SSH watched user (root)
 60.249.251.88 # SSH failed login, SSH watched user (root)
+60.250.215.200 # SSH failed login, SSH watched user (root)
 61.143.227.17 # SSH failed login
 61.177.36.109 # SSH failed login
 61.246.239.15 # SSH failed login, SSH watched user (root)
@@ -125,10 +139,12 @@
 64.89.160.67 # HTTP 404
 64.227.168.73 # HTTP 404
 65.20.143.19 # SSH failed login
+65.20.157.113 # SSH failed login
 65.20.171.203 # SSH failed login, SSH watched user (root)
 65.20.173.146 # SSH failed login, SSH watched user (root)
 65.20.179.251 # SSH failed login
 65.20.204.88 # SSH failed login
+65.20.226.106 # SSH failed login, SSH watched user (root)
 65.20.230.38 # SSH failed login
 65.20.237.94 # SSH failed login, SSH watched user (root)
 65.49.1.132 # HTTP 404
@@ -136,6 +152,7 @@
 66.248.204.220 # SSH failed login, SSH watched user (root)
 67.108.0.249 # HTTP 404
 67.197.154.203 # SSH failed login
+67.197.246.34 # SSH failed login, SSH watched user (root)
 68.235.241.246 # SSH failed login, SSH watched user (root)
 69.5.169.109 # HTTP 404
 69.6.221.18 # SSH failed login, SSH watched user (root)
@@ -143,7 +160,10 @@
 69.126.144.30 # SSH failed login
 70.166.129.94 # SSH failed login, SSH watched user (root)
 70.177.157.69 # SSH failed login, SSH watched user (root)
+70.184.183.12 # SSH failed login
 70.187.113.160 # SSH failed login, SSH watched user (root)
+71.60.1.99 # SSH failed login
+71.229.1.186 # SSH failed login
 71.235.27.139 # SSH failed login
 72.14.191.133 # HTTP 404
 73.51.207.29 # SSH failed login
@@ -153,9 +173,11 @@
 75.24.109.248 # SSH failed login
 76.80.32.245 # SSH failed login, SSH watched user (root)
 77.90.185.243 # HTTP 404
+77.105.207.233 # SSH failed login, SSH watched user (root)
 77.239.124.161 # SSH failed login, SSH watched user (root)
 77.239.124.226 # SSH failed login
 78.38.64.79 # SSH failed login
+78.66.44.61 # SSH failed login
 78.66.45.101 # SSH failed login
 78.66.248.195 # SSH failed login
 78.67.161.64 # SSH failed login, SSH watched user (root)
@@ -168,6 +190,7 @@
 78.153.140.147 # HTTP 404
 78.153.140.148 # HTTP 404
 78.153.140.149 # HTTP 404
+78.197.6.173 # SSH failed login
 79.72.59.54 # SSH failed login, SSH watched user (root)
 79.112.11.161 # SSH failed login
 80.94.92.55 # SSH failed login, SSH watched user (root)
@@ -178,6 +201,7 @@
 80.94.95.116 # SSH failed login, SSH watched user (root)
 80.94.95.211 # HTTP 404
 80.94.251.101 # SSH failed login
+80.109.191.3 # SSH failed login, SSH watched user (root)
 80.216.42.246 # SSH failed login
 80.223.117.155 # SSH failed login, SSH watched user (root)
 80.223.200.184 # SSH failed login
@@ -191,6 +215,7 @@
 81.225.122.144 # SSH failed login
 81.226.112.39 # SSH failed login
 81.230.83.203 # SSH failed login, SSH watched user (root)
+81.233.89.69 # SSH failed login, SSH watched user (root)
 81.244.240.64 # SSH failed login
 82.96.32.75 # SSH failed login, SSH watched user (root)
 82.117.126.160 # SSH failed login
@@ -202,6 +227,7 @@
 83.191.176.248 # SSH failed login, SSH watched user (root)
 83.191.181.23 # SSH failed login, SSH watched user (root)
 83.191.188.140 # SSH failed login, SSH watched user (root)
+83.209.249.224 # SSH failed login
 83.226.181.38 # SSH failed login
 83.227.207.31 # SSH failed login
 83.239.84.130 # SSH failed login
@@ -211,11 +237,13 @@
 85.12.248.68 # SSH failed login, SSH watched user (root)
 85.93.45.33 # SSH failed login, SSH watched user (root)
 85.155.15.188 # SSH failed login
-85.159.165.216 # SSH failed login
+85.159.165.216 # SSH failed login, SSH watched user (root)
 85.225.10.42 # SSH failed login, SSH watched user (root)
+85.234.8.116 # SSH failed login
 86.54.31.38 # HTTP 404
 86.104.85.228 # SSH failed login
 86.104.94.186 # SSH failed login
+86.104.95.134 # SSH failed login
 87.58.199.140 # HTTP 404
 87.103.126.54 # SSH failed login, SSH watched user (root)
 89.37.172.141 # HTTP 404
@@ -226,6 +254,7 @@
 90.3.52.220 # SSH failed login, SSH watched user (root)
 90.224.49.192 # SSH failed login
 90.224.90.243 # SSH failed login, SSH watched user (root)
+90.226.238.36 # SSH failed login
 90.230.115.5 # SSH failed login
 91.92.33.46 # HTTP 404
 91.92.47.16 # HTTP 404
@@ -253,10 +282,13 @@
 94.255.245.175 # SSH failed login, SSH watched user (root)
 94.255.255.26 # SSH failed login
 95.153.111.219 # SSH failed login
+95.165.159.70 # SSH failed login
 95.214.52.228 # HTTP 404
 96.62.224.192 # HTTP 404
-96.78.175.36 # SSH watched user (root)
+96.78.175.36 # SSH failed login, SSH watched user (root)
+98.174.61.78 # SSH failed login
 99.18.45.197 # SSH watched user (root)
+101.13.4.119 # SSH failed login, SSH watched user (root)
 101.13.5.39 # SSH failed login, SSH watched user (root)
 101.36.116.204 # SSH failed login, SSH watched user (root)
 101.36.228.201 # SSH failed login, SSH watched user (root)
@@ -278,6 +310,7 @@
 104.194.37.176 # SSH failed login, SSH watched user (root)
 104.247.75.8 # SSH failed login, SSH watched user (root)
 104.248.198.136 # HTTP 404
+106.12.148.154 # SSH watched user (root)
 106.243.155.71 # SSH watched user (root)
 107.208.166.199 # SSH failed login, SSH watched user (root)
 108.198.81.177 # SSH failed login
@@ -288,6 +321,7 @@
 110.25.110.133 # SSH failed login
 110.172.147.190 # SSH failed login
 110.173.135.123 # SSH failed login
+111.42.175.101 # SSH failed login
 111.70.23.236 # SSH failed login
 111.70.29.158 # SSH failed login, SSH watched user (root)
 111.70.32.179 # SSH failed login
@@ -296,6 +330,7 @@
 112.74.98.173 # HTTP 404
 112.161.26.125 # SSH failed login, SSH watched user (root)
 112.168.255.132 # SSH failed login
+112.186.241.118 # SSH failed login
 112.194.164.232 # SSH failed login, SSH watched user (root)
 112.196.52.107 # SSH failed login
 113.137.40.250 # SSH watched user (root)
@@ -305,6 +340,7 @@
 115.79.192.73 # SSH watched user (root)
 115.245.122.146 # SSH failed login
 116.48.143.166 # SSH failed login, SSH watched user (root)
+116.86.211.61 # SSH failed login, SSH watched user (root)
 116.135.67.93 # SSH watched user (root)
 116.163.22.44 # SSH failed login, SSH watched user (root)
 117.24.174.11 # SSH watched user (root)
@@ -322,10 +358,12 @@
 118.145.239.129 # SSH watched user (root)
 118.193.45.134 # SSH watched user (root)
 119.166.204.110 # SSH failed login, SSH watched user (root)
+119.198.191.180 # SSH failed login, SSH watched user (root)
 119.204.122.94 # SSH failed login, SSH watched user (root)
 119.236.138.60 # SSH failed login, SSH watched user (root)
 120.26.25.249 # HTTP 404
 120.48.71.14 # SSH failed login, SSH watched user (root)
+120.76.242.185 # HTTP 404
 120.87.99.202 # SSH failed login, SSH watched user (root)
 121.129.7.154 # SSH failed login
 121.135.47.141 # SSH failed login
@@ -334,19 +372,25 @@
 121.178.185.141 # SSH failed login, SSH watched user (root)
 121.179.95.98 # SSH failed login, SSH watched user (root)
 121.224.5.228 # SSH watched user (root)
+121.229.107.184 # SSH failed login
+122.15.129.26 # SSH failed login
 122.166.253.226 # SSH failed login
 122.168.197.245 # SSH failed login
 122.179.163.27 # SSH failed login
 122.184.78.201 # HTTP 404
 122.185.44.206 # SSH failed login
+123.59.7.18 # SSH failed login
 123.212.9.122 # SSH failed login
 124.123.68.73 # SSH failed login
 124.195.255.12 # SSH failed login
 124.217.247.71 # HTTP 404
+125.17.190.30 # SSH failed login
+125.20.207.154 # SSH failed login
 125.59.204.176 # SSH failed login
 125.124.42.183 # SSH watched user (root)
 125.134.167.124 # SSH failed login, SSH watched user (root)
 125.139.124.120 # SSH failed login
+125.228.154.55 # SSH failed login, SSH watched user (root)
 128.85.44.208 # SSH failed login, SSH watched user (root)
 128.185.33.241 # SSH failed login
 129.213.151.234 # HTTP 404
@@ -396,6 +440,7 @@
 163.182.245.51 # SSH failed login
 164.77.159.114 # SSH failed login, SSH watched user (root)
 164.160.147.39 # SSH failed login
+165.154.22.180 # SSH failed login
 165.154.163.10 # HTTP 404
 167.71.52.134 # HTTP 404
 167.99.173.71 # HTTP 404
@@ -409,6 +454,7 @@
 174.134.45.64 # SSH failed login
 175.6.78.102 # SSH watched user (root)
 175.37.82.240 # SSH failed login, SSH watched user (root)
+175.197.153.166 # SSH failed login
 175.206.1.60 # SSH failed login, SSH watched user (root)
 176.32.193.16 # HTTP 404
 176.78.62.236 # SSH watched user (root)
@@ -421,6 +467,7 @@
 177.135.206.10 # SSH failed login, SSH watched user (root)
 177.159.150.111 # SSH failed login
 178.128.184.206 # SSH failed login
+178.178.194.135 # SSH failed login
 178.178.222.61 # SSH failed login
 179.43.189.106 # HTTP 404
 179.184.85.167 # SSH failed login, SSH watched user (root)
@@ -434,6 +481,7 @@
 182.95.127.110 # SSH failed login
 182.95.181.50 # SSH failed login, SSH watched user (root)
 182.95.232.186 # SSH failed login
+182.253.252.112 # SSH failed login, SSH watched user (root)
 183.56.179.201 # SSH failed login, SSH watched user (root)
 183.104.220.152 # SSH failed login, SSH watched user (root)
 183.195.135.222 # SSH failed login, SSH watched user (root)
@@ -450,13 +498,17 @@
 187.40.215.162 # SSH failed login
 187.49.63.41 # SSH failed login
 187.51.84.86 # SSH failed login
-187.51.219.26 # SSH failed login
+187.51.219.26 # SSH failed login, SSH watched user (root)
+187.58.66.231 # SSH failed login
 187.58.241.90 # SSH failed login
+187.93.202.22 # SSH failed login
 187.115.144.103 # SSH failed login
 187.218.57.50 # SSH failed login, SSH watched user (root)
 188.134.69.129 # SSH failed login
 188.240.59.19 # HTTP 404
+189.52.52.162 # SSH failed login, SSH watched user (root)
 189.56.0.19 # SSH failed login, SSH watched user (root)
+189.114.136.231 # SSH failed login
 189.222.29.181 # SSH failed login
 189.222.152.7 # SSH failed login, SSH watched user (root)
 190.142.68.186 # HTTP 404
@@ -467,6 +519,7 @@
 193.32.162.84 # SSH failed login, SSH watched user (root)
 193.46.255.86 # SSH failed login, SSH watched user (root)
 193.47.62.148 # SSH failed login, SSH watched user (root)
+193.47.62.149 # SSH failed login, SSH watched user (root)
 193.47.62.152 # SSH failed login
 193.47.62.153 # SSH failed login, SSH watched user (root)
 193.95.2.47 # SSH failed login, SSH watched user (root)
@@ -485,6 +538,7 @@
 196.190.151.250 # SSH failed login, SSH watched user (root)
 196.251.102.175 # HTTP 404
 198.145.109.200 # SSH failed login, SSH watched user (root)
+199.165.159.185 # HTTP 404
 200.24.131.229 # SSH failed login, SSH watched user (root)
 200.33.146.139 # SSH failed login, SSH watched user (root)
 200.39.135.232 # HTTP 404
@@ -494,12 +548,14 @@
 200.149.51.6 # SSH failed login
 200.153.86.250 # SSH failed login, SSH watched user (root)
 200.159.0.218 # SSH failed login
+200.175.201.167 # SSH failed login
 200.232.114.71 # SSH failed login
 201.28.234.10 # SSH failed login
 201.63.67.250 # SSH failed login, SSH watched user (root)
 201.86.42.211 # SSH failed login
 201.86.46.145 # SSH failed login
 201.131.135.53 # SSH failed login, SSH watched user (root)
+202.39.11.215 # SSH failed login
 202.101.144.44 # SSH failed login, SSH watched user (root)
 203.55.221.42 # SSH failed login
 203.56.46.78 # SSH watched user (root)
@@ -519,8 +575,11 @@
 211.54.103.121 # SSH failed login
 211.58.176.42 # SSH failed login
 211.95.159.159 # SSH watched user (root)
+212.116.240.135 # HTTP 404
 212.132.77.152 # HTTP 404
 213.65.141.17 # SSH failed login
+213.67.35.178 # SSH failed login
+213.101.129.16 # SSH failed login
 213.154.80.51 # SSH failed login
 213.166.84.34 # HTTP 404
 213.166.84.43 # HTTP 404
@@ -533,6 +592,7 @@
 216.180.246.51 # HTTP 404
 216.180.246.56 # HTTP 404
 216.180.246.105 # HTTP 404
+216.180.246.147 # HTTP 404
 216.180.246.155 # HTTP 404
 216.180.246.172 # HTTP 404
 216.180.246.208 # HTTP 404
@@ -542,7 +602,7 @@
 217.72.35.65 # SSH failed login, SSH watched user (root)
 217.146.80.104 # HTTP 404
 217.208.90.253 # SSH failed login
-217.210.69.172 # SSH failed login
+217.210.69.172 # SSH failed login, SSH watched user (root)
 217.211.15.160 # SSH failed login, SSH watched user (root)
 217.211.212.165 # SSH failed login, SSH watched user (root)
 217.211.237.225 # SSH failed login, SSH watched user (root)
@@ -551,10 +611,12 @@
 218.4.110.186 # SSH failed login, SSH watched user (root)
 218.23.170.184 # SSH failed login, SSH watched user (root)
 218.27.205.159 # SSH failed login
+218.59.235.170 # SSH failed login
 218.66.24.151 # SSH watched user (root)
 218.153.110.58 # SSH failed login, SSH watched user (root)
 218.206.136.24 # SSH failed login, SSH watched user (root)
 219.112.84.159 # SSH failed login, SSH watched user (root)
+219.141.226.82 # SSH failed login
 219.248.4.146 # SSH failed login
 220.158.158.13 # SSH failed login
 221.195.114.14 # SSH failed login, SSH watched user (root)
