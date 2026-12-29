@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 232
-# Updated: 2026-12-28 00:26:53 UTC
+# Entries: 234
+# Updated: 2026-12-29 00:09:36 UTC
 1
 1111
 1234
@@ -43,6 +43,7 @@ apache
 app
 array
 auto
+backend
 backup
 backups
 barbara
@@ -57,6 +58,7 @@ cf1c22
 charles
 chen
 christopher
+cisco
 claude
 client
 clore
@@ -74,6 +76,7 @@ demo
 deploy
 dev
 developer
+devuser
 docker
 donald
 ec2-user
@@ -209,7 +212,6 @@ trading
 ts3
 tsserver
 ubnt
-ubuntu
 ubuntu1
 ubuntu123
 unknown
