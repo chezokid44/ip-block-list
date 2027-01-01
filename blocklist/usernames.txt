@@ -1,6 +1,6 @@
 # SSH usernames tried in failed logins (from 2 or more different IPs)
-# Entries: 245
-# Updated: 2027-01-01 00:14:46 UTC
+# Entries: 251
+# Updated: 2027-01-01 00:24:08 UTC
 1
 1111
 1234
@@ -52,6 +52,7 @@ belkinstyle
 bin
 bittensor
 blank
+brandon
 btf
 carlos
 centos
@@ -80,6 +81,7 @@ developer
 devuser
 docker
 donald
+dspace
 ec2-user
 eigenlayer
 elastic
@@ -169,12 +171,14 @@ paul
 peter
 pi
 plex
+pos
 postgres
 proftpd
 prueba
 ps
 psybnc
 public
+qwerty
 rebecca
 richard
 robert
@@ -185,6 +189,7 @@ server
 server1
 service
 sftp
+sftpuser
 software
 sol
 solana
@@ -198,6 +203,7 @@ star
 steam
 steven
 student
+student2
 super
 supervisor
 support
@@ -222,7 +228,6 @@ trading
 ts3
 tsserver
 ubnt
-ubuntu
 ubuntu1
 ubuntu123
 unknown
@@ -242,6 +247,7 @@ vyatta
 vyos
 webtest
 william
+wsz
 www
 xbmc
 zabbix
